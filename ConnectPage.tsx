@@ -1,0 +1,298 @@
+import { useEffect, useState } from "react";
+import { friendlyError } from "../lib/ai";
+import { DEMO_MODE } from "../lib/config";
+import { listModels, PROVIDERS, startOpenRouterLogin, type ModelOption, type ProviderId } from "../lib/providers";
+import { connectProvider, disconnectProvider, isReady, setModel, setSyncKeys, useAISettings } from "../lib/settings";
+
+const ORDER: ProviderId[] = ["gemini", "openrouter", "groq"];
+
+const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 6)}…${k.slice(-4)}` : "••••");
+
+interface Props {
+  onDone?: () => void;
+  /** 로그인 직후 처음 보는 경우 */
+  firstRun?: boolean;
+  notice?: string;
+}
+
+export function ConnectPage({ onDone, firstRun, notice }: Props) {
+  const s = useAISettings();
+  const [models, setModels] = useState<Partial<Record<ProviderId, ModelOption[]>>>({});
+  const [modelErr, setModelErr] = useState<Partial<Record<ProviderId, string>>>({});
+  const connected = ORDER.filter((p) => s.keys[p]);
+
+  useEffect(() => {
+    connected.forEach((p) => {
+      if (models[p] || DEMO_MODE) return;
+      listModels(p, s.keys[p]!)
+        .then((list) => setModels((m) => ({ ...m, [p]: list })))
+        .catch((e) => setModelErr((m) => ({ ...m, [p]: friendlyError(e) })));
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connected.join(",")]);
+
+  return (
+    <div className="connect">
+      <div className="connect-head">
+        <h2>{firstRun ? "마지막 단계: AI 연결하기" : "AI 연결"}</h2>
+        <p>
+          문제를 만들고 검증할 AI를 <b>본인 계정</b>으로 연결합니다. 셋 중 하나만 연결해도 됩니다. 이 사이트에는 서버가 없어서 키는
+          어디로도 보내지지 않고, 사용량은 본인 계정의 무료 한도에서 차감됩니다.
+        </p>
+        <label className="check">
+          <input type="checkbox" checked={s.syncKeys !== false} onChange={(e) => setSyncKeys(e.target.checked)} />
+          다른 기기에서도 자동 연결 — 키를 내 Google Drive(이 앱 폴더의 settings.json)에도 저장
+        </label>
+        <p className="hint">
+          끄면 키는 이 브라우저에만 남고, 다른 기기에서는 다시 연결해야 합니다. 공용 컴퓨터에서는 사용 후 로그아웃하고 연결을 해제하세요.
+        </p>
+      </div>
+      {notice && <div className="status">{notice}</div>}
+
+      <div className="provider-grid">
+        {ORDER.map((p) => (
+          <ProviderCard key={p} id={p} apiKey={s.keys[p]} recommended={p === "gemini"} onModels={(list) => setModels((m) => ({ ...m, [p]: list }))} />
+        ))}
+      </div>
+
+      {connected.length > 0 && (
+        <section className="panel model-pick">
+          <h3>사용할 모델</h3>
+          <div className="model-row">
+            <ModelSelect
+              label="출제 모델"
+              hint="문제와 해설을 만듭니다."
+              value={s.gen}
+              connected={connected}
+              models={models}
+              errors={modelErr}
+              onChange={(ref) => setModel("gen", ref)}
+            />
+            <ModelSelect
+              label="검증 모델"
+              hint="정답을 가리고 풀어 본 뒤 검수합니다. 출제와 다른 모델(가능하면 다른 회사)을 쓰면 더 독립적으로 검증됩니다."
+              value={s.review}
+              connected={connected}
+              models={models}
+              errors={modelErr}
+              onChange={(ref) => setModel("review", ref)}
+            />
+          </div>
+          {s.review && !PROVIDERS[s.review.provider].supportsSearch && (
+            <p className="hint">Google 검색으로 법령을 확인하는 기능은 검증 모델이 Gemini 일 때만 동작합니다.</p>
+          )}
+          {onDone && (
+            <button className="btn primary" onClick={onDone} disabled={!isReady(s)}>
+              문제 만들러 가기
+            </button>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function ProviderCard({
+  id,
+  apiKey,
+  recommended,
+  onModels,
+}: {
+  id: ProviderId;
+  apiKey?: string;
+  recommended?: boolean;
+  onModels: (list: ModelOption[]) => void;
+}) {
+  const info = PROVIDERS[id];
+  const [input, setInput] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [manual, setManual] = useState(id !== "openrouter");
+
+  async function connect(raw: string) {
+    const key = raw.trim();
+    setErr("");
+    if (!key) return setErr("키를 붙여넣어 주세요.");
+    if (!key.startsWith(info.keyPrefix) && !DEMO_MODE)
+      return setErr(`${info.name} 키는 보통 ‘${info.keyPrefix}’ 로 시작합니다. 다른 서비스의 키가 아닌지 확인하세요.`);
+    setBusy(true);
+    try {
+      if (!DEMO_MODE) onModels(await listModels(id, key));
+      connectProvider(id, key);
+      setInput("");
+    } catch (e) {
+      setErr(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function pasteAndConnect() {
+    try {
+      const text = await navigator.clipboard.readText();
+      setInput(text);
+      if (text.trim()) await connect(text);
+    } catch {
+      setErr("클립보드를 읽을 수 없습니다. 입력란에 직접 붙여넣어(Ctrl+V / ⌘V) 주세요.");
+    }
+  }
+
+  return (
+    <article className={`provider ${apiKey ? "is-on" : ""}`}>
+      <header>
+        <h3>
+          {info.name} {recommended && <span className="tag tag-info">추천</span>}
+        </h3>
+        {apiKey ? <span className="badge pass">연결됨</span> : <span className="badge none">미연결</span>}
+      </header>
+      <p className="dim">{info.tagline}</p>
+
+      {apiKey ? (
+        <div className="connected-row">
+          <code>{mask(apiKey)}</code>
+          <button className="btn ghost small" onClick={() => disconnectProvider(id)}>
+            연결 해제
+          </button>
+        </div>
+      ) : (
+        <>
+          {id === "openrouter" && (
+            <div className="oauth">
+              <button className="btn primary block" onClick={() => (DEMO_MODE ? connectProvider(id, "demo") : startOpenRouterLogin())}>
+                OpenRouter로 연결하기
+              </button>
+              <p className="hint">{info.signupNote}</p>
+              {!manual && (
+                <button className="link" onClick={() => setManual(true)}>
+                  키를 직접 입력할게요
+                </button>
+              )}
+            </div>
+          )}
+          {manual && (
+            <ol className="steps">
+              <li>
+                <a className="btn ghost small" href={info.keyPage} target="_blank" rel="noreferrer">
+                  {id === "gemini" ? "Google AI Studio 열기 ↗" : id === "groq" ? "Groq 콘솔 열기 ↗" : "OpenRouter 키 페이지 ↗"}
+                </a>
+                {id !== "openrouter" && <span className="dim"> {info.signupNote}</span>}
+              </li>
+              <li>
+                {id === "gemini"
+                  ? "‘API 키 만들기(Create API key)’를 누르고 만들어진 키를 복사합니다."
+                  : "‘Create API Key’를 누르고 만들어진 키를 복사합니다."}
+              </li>
+              <li>
+                <div className="key-input">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    placeholder={`${info.keyPrefix}… 키 붙여넣기`}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => e.key === "Enter" && connect(input)}
+                  />
+                  <button className="btn ghost small" onClick={pasteAndConnect} disabled={busy}>
+                    붙여넣기
+                  </button>
+                  <button className="btn small" onClick={() => connect(input)} disabled={busy}>
+                    {busy ? "확인 중…" : "연결"}
+                  </button>
+                </div>
+              </li>
+            </ol>
+          )}
+          {err && <div className="alert">{err}</div>}
+        </>
+      )}
+    </article>
+  );
+}
+
+function ModelSelect(p: {
+  label: string;
+  hint: string;
+  value?: { provider: ProviderId; model: string };
+  connected: ProviderId[];
+  models: Partial<Record<ProviderId, ModelOption[]>>;
+  errors: Partial<Record<ProviderId, string>>;
+  onChange: (ref: { provider: ProviderId; model: string }) => void;
+}) {
+  const [custom, setCustom] = useState(false);
+  const cur = p.value ? `${p.value.provider}|${p.value.model}` : "";
+  return (
+    <div className="field">
+      <label>{p.label}</label>
+      {!custom ? (
+        <select
+          value={cur}
+          onChange={(e) => {
+            if (e.target.value === "__custom") return setCustom(true);
+            const [provider, ...rest] = e.target.value.split("|");
+            p.onChange({ provider: provider as ProviderId, model: rest.join("|") });
+          }}
+        >
+          {p.connected.map((prov) => {
+            const list = p.models[prov] ?? [];
+            const ids = new Set(list.map((m) => m.id));
+            const extras = [PROVIDERS[prov].defaultGen, PROVIDERS[prov].defaultReview, p.value?.provider === prov ? p.value.model : ""]
+              .filter((x) => x && !ids.has(x))
+              .filter((x, i, a) => a.indexOf(x) === i);
+            return (
+              <optgroup key={prov} label={PROVIDERS[prov].name}>
+                {extras.map((m) => (
+                  <option key={m} value={`${prov}|${m}`}>
+                    {m}
+                    {m === PROVIDERS[prov].defaultGen || m === PROVIDERS[prov].defaultReview ? " (추천)" : ""}
+                  </option>
+                ))}
+                {list.map((m) => (
+                  <option key={m.id} value={`${prov}|${m.id}`}>
+                    {m.label}
+                    {m.id === PROVIDERS[prov].defaultGen || m.id === PROVIDERS[prov].defaultReview ? " (추천)" : ""}
+                  </option>
+                ))}
+              </optgroup>
+            );
+          })}
+          <option value="__custom">모델 ID 직접 입력…</option>
+        </select>
+      ) : (
+        <CustomModel connected={p.connected} onDone={(ref) => (p.onChange(ref), setCustom(false))} onCancel={() => setCustom(false)} />
+      )}
+      <p className="hint">{p.hint}</p>
+      {p.connected.map((prov) => p.errors[prov] && <p key={prov} className="hint">모델 목록을 불러오지 못했습니다: {p.errors[prov]}</p>)}
+    </div>
+  );
+}
+
+function CustomModel({
+  connected,
+  onDone,
+  onCancel,
+}: {
+  connected: ProviderId[];
+  onDone: (r: { provider: ProviderId; model: string }) => void;
+  onCancel: () => void;
+}) {
+  const [prov, setProv] = useState<ProviderId>(connected[0]);
+  const [id, setId] = useState("");
+  return (
+    <div className="key-input">
+      <select value={prov} onChange={(e) => setProv(e.target.value as ProviderId)}>
+        {connected.map((c) => (
+          <option key={c} value={c}>
+            {PROVIDERS[c].name}
+          </option>
+        ))}
+      </select>
+      <input placeholder="모델 ID" value={id} onChange={(e) => setId(e.target.value)} />
+      <button className="btn small" disabled={!id.trim()} onClick={() => onDone({ provider: prov, model: id.trim() })}>
+        적용
+      </button>
+      <button className="btn ghost small" onClick={onCancel}>
+        취소
+      </button>
+    </div>
+  );
+}
