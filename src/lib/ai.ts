@@ -1,6 +1,6 @@
 import type { Subject } from "../subjects";
 import { DEMO_MODE } from "./config";
-import { chat, PROVIDERS, ProviderError, type ModelRef } from "./providers";
+import { chat, PROVIDERS, ProviderError, type ModelRef, type StreamProgress } from "./providers";
 import { getSettings } from "./settings";
 import {
   blindSchema,
@@ -117,6 +117,9 @@ function geminiKeyHelp(e: ProviderError): string | null {
 export function friendlyError(e: unknown): string {
   if (e instanceof ProviderError) {
     const name = PROVIDERS[e.provider].name;
+    if (e.reason === "ABORTED") return "중지했습니다.";
+    if (e.reason === "TIMEOUT")
+      return `${name} 응답이 너무 오래 걸려 중단했습니다(${e.message}). 문항 수를 줄이거나, ‘AI 연결’에서 더 가벼운 모델(Flash-Lite 계열)을 골라 보세요.`;
     const code = e.reason ? ` [${e.reason}]` : "";
     if (e.provider === "gemini") {
       const help = geminiKeyHelp(e);
@@ -154,6 +157,9 @@ export async function generateQuestions(opts: {
   avoidStems: string[];
   extraRequest: string;
   onProgress?: (done: number, total: number) => void;
+  /** 실시간 진행(생각 중/작성 중, 글자 수) */
+  onLive?: (p: StreamProgress) => void;
+  signal?: AbortSignal;
 }): Promise<Question[]> {
   const plan = buildPlan(opts.topics, opts.count, opts.formats);
   if (DEMO_MODE) return demoGenerate(opts.subject, plan, opts.difficulty);
@@ -171,6 +177,8 @@ export async function generateQuestions(opts: {
       schema: generationSchema,
       temperature: 0.9,
       purpose: "gen",
+      onProgress: opts.onLive,
+      signal: opts.signal,
     });
     const parsed = parseJsonLoose<{ questions: (Partial<QuestionCore> & { index: number })[] }>(res.text);
     if (!Array.isArray(parsed.questions)) throw new Error("모델 응답 형식이 올바르지 않습니다. 다시 시도하거나 다른 모델을 고르세요.");
@@ -221,6 +229,7 @@ export async function verifyQuestions(
   qs: Question[],
   useSearch: boolean,
   onProgress?: (done: number, total: number) => void,
+  live?: { onLive?: (p: StreamProgress) => void; signal?: AbortSignal },
 ): Promise<Question[]> {
   if (DEMO_MODE) return demoVerify(qs);
   const rv = requireModel("review");
@@ -232,6 +241,14 @@ export async function verifyQuestions(
     const blindText = chunk.map((q, i) => renderQuestion(q, i, false)).join("\n\n");
     const reviewText = chunk.map((q, i) => renderQuestion(q, i, true, q)).join("\n\n");
 
+    const prog = { blind: { phase: "waiting", chars: 0 } as StreamProgress, review: { phase: "waiting", chars: 0 } as StreamProgress };
+    const report = () => {
+      const phases = [prog.blind.phase, prog.review.phase];
+      live?.onLive?.({
+        phase: phases.includes("writing") ? "writing" : phases.includes("thinking") ? "thinking" : "waiting",
+        chars: prog.blind.chars + prog.review.chars,
+      });
+    };
     const [blindRes, reviewRes] = await Promise.allSettled([
       chat(rv.ref, rv.key, {
         system: blindSystemPrompt(subject.name),
@@ -239,6 +256,8 @@ export async function verifyQuestions(
         schema: blindSchema,
         temperature: 0,
         purpose: "blind",
+        onProgress: (p) => ((prog.blind = p), report()),
+        signal: live?.signal,
       }),
       chat(rv.ref, rv.key, {
         system: reviewSystemPrompt(subject, search),
@@ -247,9 +266,13 @@ export async function verifyQuestions(
         search,
         temperature: 0,
         purpose: "review",
+        onProgress: (p) => ((prog.review = p), report()),
+        signal: live?.signal,
       }),
     ]);
 
+    for (const r of [blindRes, reviewRes])
+      if (r.status === "rejected" && r.reason instanceof ProviderError && r.reason.reason === "ABORTED") throw r.reason;
     let blind: BlindResult[] = [];
     if (blindRes.status === "fulfilled") {
       try {

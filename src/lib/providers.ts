@@ -31,7 +31,7 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
       "로그인한 구글 계정으로 Google AI Studio 에서 바로 키를 만들 수 있습니다. 카드 등록이 필요 없습니다. Google Cloud 콘솔에서 따로 만든 키는 API 사용 설정·키 제한을 직접 맞춰야 하니, AI Studio 에서 만드는 것을 권장합니다.",
     supportsSearch: true,
     defaultGen: "gemini-3.8-flash",
-    defaultReview: "gemini-4-hydrogen",
+    defaultReview: "gemini-3.6-flash",
   },
   openrouter: {
     id: "openrouter",
@@ -56,6 +56,23 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     defaultReview: "qwen/qwen3.8-27b",
   },
 };
+
+/** 연결된 키에서 실제로 쓸 수 있는 모델 중에서 출제·검증 기본값을 고른다(가능하면 서로 다른 모델). */
+const PREFERRED: Partial<Record<ProviderId, { gen: string[]; review: string[] }>> = {
+  gemini: {
+    gen: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    review: ["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+  },
+};
+export function pickDefaults(p: ProviderId, available: { id: string }[]): { gen: string; review: string } {
+  const ids = new Set(available.map((m) => m.id));
+  const pref = PREFERRED[p];
+  const info = PROVIDERS[p];
+  if (!pref || !ids.size) return { gen: info.defaultGen, review: info.defaultReview };
+  const gen = pref.gen.find((m) => ids.has(m)) || (ids.has(info.defaultGen) ? info.defaultGen : [...ids][0]);
+  const review = pref.review.find((m) => ids.has(m) && m !== gen) || pref.review.find((m) => ids.has(m)) || gen;
+  return { gen, review };
+}
 
 export interface ModelRef {
   provider: ProviderId;
@@ -167,6 +184,86 @@ export interface ChatRequest {
   search?: boolean;
   /** 사용량 기록용 */
   purpose: Purpose;
+  /** 진행 상황(생각 중 / 작성 중 + 글자 수) */
+  onProgress?: (p: StreamProgress) => void;
+  /** 사용자가 ‘중지’를 누르면 취소 */
+  signal?: AbortSignal;
+}
+
+export interface StreamProgress {
+  phase: "waiting" | "thinking" | "writing";
+  chars: number;
+}
+
+/** 아무 데이터도 오지 않으면 끊는 시간, 한 요청의 최대 시간 */
+export const IDLE_TIMEOUT_MS = 120_000;
+export const TOTAL_TIMEOUT_MS = 300_000;
+
+/** SSE 블록에서 data: 줄만 모은다 */
+function sseData(block: string): string {
+  return block
+    .split(/\r?\n/)
+    .filter((l) => l.startsWith("data:"))
+    .map((l) => l.slice(5).trimStart())
+    .join("\n");
+}
+
+/**
+ * SSE 스트림으로 요청을 보내고 이벤트(JSON)를 하나씩 넘긴다.
+ * - 사용자 중지(signal), 무응답(IDLE), 전체 시간(TOTAL) 제한을 건다.
+ */
+async function streamSSE(
+  provider: ProviderId,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal | undefined,
+  onEvent: (data: string) => void,
+): Promise<Response> {
+  const ctrl = new AbortController();
+  let why: "user" | "idle" | "total" | null = null;
+  const abort = (w: "user" | "idle" | "total") => {
+    why ??= w;
+    ctrl.abort();
+  };
+  if (signal?.aborted) abort("user");
+  signal?.addEventListener("abort", () => abort("user"), { once: true });
+  const total = setTimeout(() => abort("total"), TOTAL_TIMEOUT_MS);
+  let idle = setTimeout(() => abort("idle"), IDLE_TIMEOUT_MS);
+  const bump = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => abort("idle"), IDLE_TIMEOUT_MS);
+  };
+  try {
+    const res = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!res.ok) throw await readError(provider, res);
+    const reader = res.body!.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      bump();
+      buf += dec.decode(value, { stream: true });
+      let i: number;
+      while ((i = buf.search(/\r?\n\r?\n/)) >= 0) {
+        const block = buf.slice(0, i);
+        buf = buf.slice(i).replace(/^\r?\n\r?\n/, "");
+        const data = sseData(block);
+        if (data && data !== "[DONE]") onEvent(data);
+      }
+    }
+    const rest = sseData(buf);
+    if (rest && rest !== "[DONE]") onEvent(rest);
+    return res;
+  } catch (e) {
+    if (why === "user") throw new ProviderError(provider, 499, "사용자가 중지했습니다.", "ABORTED");
+    if (why === "idle") throw new ProviderError(provider, 408, `${IDLE_TIMEOUT_MS / 1000}초 동안 응답이 없어 중단했습니다.`, "TIMEOUT");
+    if (why === "total") throw new ProviderError(provider, 408, `${TOTAL_TIMEOUT_MS / 1000}초가 지나 중단했습니다.`, "TIMEOUT");
+    throw e;
+  } finally {
+    clearTimeout(total);
+    clearTimeout(idle);
+  }
 }
 
 export interface ChatResult {
@@ -203,30 +300,53 @@ async function geminiChat(model: string, key: string, req: ChatRequest, structur
     generationConfig,
   };
   if (req.search) body.tools = [{ google_search: {} }];
-  const res = await fetch(`${GEMINI_BASE}/models/${encodeURIComponent(model)}:generateContent`, {
-    method: "POST",
-    headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await readError("gemini", res);
+
+  let text = "";
+  let finish = "";
+  let block = "";
+  let usage: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number } = {};
+  const chunks: { web?: { uri?: string; title?: string } }[] = [];
+  req.onProgress?.({ phase: "waiting", chars: 0 });
+  try {
+    await streamSSE(
+      "gemini",
+      `${GEMINI_BASE}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`,
+      { method: "POST", headers: { "x-goog-api-key": key, "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      req.signal,
+      (data) => {
+        const j = JSON.parse(data);
+        if (j.error) throw new ProviderError("gemini", j.error.code || 500, j.error.message || "오류", j.error.status || "");
+        const cand = j.candidates?.[0];
+        for (const part of cand?.content?.parts || []) {
+          if (part.thought) req.onProgress?.({ phase: "thinking", chars: text.length });
+          else if (part.text) {
+            text += part.text;
+            req.onProgress?.({ phase: "writing", chars: text.length });
+          }
+        }
+        if (cand?.finishReason) finish = cand.finishReason;
+        if (cand?.groundingMetadata?.groundingChunks) chunks.push(...cand.groundingMetadata.groundingChunks);
+        if (j.promptFeedback?.blockReason) block = j.promptFeedback.blockReason;
+        if (j.usageMetadata) usage = j.usageMetadata;
+      },
+    );
+  } catch (e) {
     // 일부 모델이 구조화 출력을 지원하지 않으면 한 번 더 일반 텍스트로 요청
-    if (useSchema && res.status === 400 && /schema|mime|json/i.test(err.message)) return geminiChat(model, key, req, false);
-    throw err;
+    if (useSchema && e instanceof ProviderError && e.status === 400 && /schema|mime|json/i.test(e.message))
+      return geminiChat(model, key, req, false);
+    throw e;
   }
-  const j = await res.json();
-  const cand = j.candidates?.[0];
-  const text = (cand?.content?.parts || [])
-    .filter((p: { thought?: boolean }) => !p.thought)
-    .map((p: { text?: string }) => p.text || "")
-    .join("");
-  if (!text) throw new ProviderError("gemini", 200, `빈 응답 (${cand?.finishReason || j.promptFeedback?.blockReason || "원인 불명"})`);
+  if (!text) throw new ProviderError("gemini", 200, `빈 응답 (${finish || block || "원인 불명"})`);
   const seen = new Set<string>();
-  const sources = (cand?.groundingMetadata?.groundingChunks || [])
-    .map((c: { web?: { uri?: string; title?: string } }) => ({ title: c.web?.title || c.web?.uri || "", uri: c.web?.uri || "" }))
-    .filter((s: { uri: string }) => s.uri && !seen.has(s.uri) && seen.add(s.uri));
-  const um = j.usageMetadata || {};
-  return { text, sources, inTokens: um.promptTokenCount || 0, outTokens: (um.candidatesTokenCount || 0) + (um.thoughtsTokenCount || 0) };
+  const sources = chunks
+    .map((c) => ({ title: c.web?.title || c.web?.uri || "", uri: c.web?.uri || "" }))
+    .filter((x) => x.uri && !seen.has(x.uri) && seen.add(x.uri));
+  return {
+    text,
+    sources,
+    inTokens: usage.promptTokenCount || 0,
+    outTokens: (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0),
+  };
 }
 
 async function openAIChat(
@@ -239,6 +359,7 @@ async function openAIChat(
   const body: Record<string, unknown> = {
     model,
     temperature: req.temperature,
+    stream: true,
     messages: [
       { role: "system", content: req.system },
       {
@@ -250,24 +371,41 @@ async function openAIChat(
     ],
   };
   if (structured && req.schema) body.response_format = { type: "json_object" };
-  const res = await fetch(`${OPENAI_BASE[provider]}/chat/completions`, {
-    method: "POST",
-    headers: openAIHeaders(provider, key),
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const err = await readError(provider, res);
-    if (structured && req.schema && res.status === 400 && /response_format|json/i.test(err.message))
+
+  let raw = "";
+  let finish = "";
+  let usage: { prompt_tokens?: number; completion_tokens?: number } = {};
+  req.onProgress?.({ phase: "waiting", chars: 0 });
+  try {
+    const res = await streamSSE(
+      provider,
+      `${OPENAI_BASE[provider]}/chat/completions`,
+      { method: "POST", headers: openAIHeaders(provider, key), body: JSON.stringify(body) },
+      req.signal,
+      (data) => {
+        const j = JSON.parse(data);
+        if (j.error) throw new ProviderError(provider, j.error.code || 500, j.error.message || "오류");
+        const ch = j.choices?.[0];
+        const d = ch?.delta || {};
+        if (d.reasoning || d.reasoning_content) req.onProgress?.({ phase: "thinking", chars: raw.length });
+        if (d.content) {
+          raw += d.content;
+          req.onProgress?.({ phase: "writing", chars: raw.length });
+        }
+        if (ch?.finish_reason) finish = ch.finish_reason;
+        if (j.usage) usage = j.usage;
+        else if (j.x_groq?.usage) usage = j.x_groq.usage;
+      },
+    );
+    if (provider === "groq") captureGroqHeaders(res.headers, model);
+  } catch (e) {
+    if (structured && req.schema && e instanceof ProviderError && e.status === 400 && /response_format|json/i.test(e.message))
       return openAIChat(provider, model, key, req, false);
-    throw err;
+    throw e;
   }
-  if (provider === "groq") captureGroqHeaders(res.headers, model);
-  const j = await res.json();
-  if (j.error) throw new ProviderError(provider, j.error.code || 500, j.error.message || "오류");
-  const raw: string = j.choices?.[0]?.message?.content || "";
   const text = raw.replace(/<think>[\s\S]*?<\/think>/g, "").trim();
-  if (!text) throw new ProviderError(provider, 200, `빈 응답 (${j.choices?.[0]?.finish_reason || "원인 불명"})`);
-  return { text, sources: [], inTokens: j.usage?.prompt_tokens || 0, outTokens: j.usage?.completion_tokens || 0 };
+  if (!text) throw new ProviderError(provider, 200, `빈 응답 (${finish || "원인 불명"})`);
+  return { text, sources: [], inTokens: usage.prompt_tokens || 0, outTokens: usage.completion_tokens || 0 };
 }
 
 /* ---------- OpenRouter OAuth (PKCE) : 버튼 한 번으로 키 받기 ---------- */

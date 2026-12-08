@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { friendlyError } from "../lib/ai";
 import { DEMO_MODE } from "../lib/config";
-import { listModels, PROVIDERS, startOpenRouterLogin, type ModelOption, type ProviderId } from "../lib/providers";
+import { listModels, pickDefaults, PROVIDERS, startOpenRouterLogin, type ModelOption, type ProviderId } from "../lib/providers";
 import { connectProvider, disconnectProvider, isReady, setModel, setSyncKeys, useAISettings } from "../lib/settings";
 
 const ORDER: ProviderId[] = ["gemini", "openrouter", "groq"];
@@ -30,6 +30,18 @@ export function ConnectPage({ onDone, firstRun, notice }: Props) {
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected.join(",")]);
+
+  // 저장된 모델이 이 키로 쓸 수 없는 모델이면(이름 변경·종료 등) 쓸 수 있는 모델로 바꾼다
+  useEffect(() => {
+    for (const kind of ["gen", "review"] as const) {
+      const ref = s[kind];
+      const list = ref ? models[ref.provider] : undefined;
+      if (!ref || !list?.length || list.some((m) => m.id === ref.model)) continue;
+      const picks = pickDefaults(ref.provider, list);
+      setModel(kind, { provider: ref.provider, model: picks[kind] });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models]);
 
   return (
     <div className="connect">
@@ -117,8 +129,13 @@ function ProviderCard({
       return setErr(`${info.name} 키는 보통 ‘${info.keyPrefix}’ 로 시작합니다. 다른 서비스의 키가 아닌지 확인하세요.`);
     setBusy(true);
     try {
-      if (!DEMO_MODE) onModels(await listModels(id, key));
-      connectProvider(id, key);
+      let picks: { gen: string; review: string } | undefined;
+      if (!DEMO_MODE) {
+        const list = await listModels(id, key);
+        onModels(list);
+        picks = pickDefaults(id, list);
+      }
+      connectProvider(id, key, picks);
       setInput("");
     } catch (e) {
       setErr(friendlyError(e));

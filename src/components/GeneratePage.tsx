@@ -1,9 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { subjects, type Subject } from "../subjects";
 import { BATCH, friendlyError, generateQuestions, verifyQuestions } from "../lib/ai";
 import { summarizeToday, useUsage } from "../lib/usage";
 import { download, toMarkdown } from "../lib/export";
-import { PROVIDERS, type ProviderId } from "../lib/providers";
+import { PROVIDERS, type ProviderId, type StreamProgress } from "../lib/providers";
 import { isReady, useAISettings } from "../lib/settings";
 import { ALL_FORMATS, DIFFICULTIES, type Difficulty, type Question, type QuestionFormat } from "../lib/types";
 import { QuestionCard } from "./QuestionCard";
@@ -33,6 +33,17 @@ export function GeneratePage(p: Props) {
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [solveMode, setSolveMode] = useState(false);
+  const [live, setLive] = useState<StreamProgress | null>(null);
+  const [startedAt, setStartedAt] = useState(0);
+  const [, setTick] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // 진행 중에는 1초마다 경과 시간을 갱신
+  useEffect(() => {
+    if (!busy) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
 
   const ai = useAISettings();
   const ready = isReady(ai);
@@ -53,8 +64,15 @@ export function GeneratePage(p: Props) {
   async function run() {
     setError("");
     setBusy(true);
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const stageStart = (label: string) => {
+      setStatus(label);
+      setLive({ phase: "waiting", chars: 0 });
+      setStartedAt(Date.now());
+    };
     try {
-      setStatus("문항을 만드는 중…");
+      stageStart(`문항 ${count}개를 만드는 중`);
       const made = await generateQuestions({
         subject: p.subject,
         topics,
@@ -63,21 +81,25 @@ export function GeneratePage(p: Props) {
         formats: [...formats],
         avoidStems: [...p.savedStems, ...results.map((r) => r.stem)],
         extraRequest: extra,
-        onProgress: (d, t) => setStatus(`문항을 만드는 중… (${d}/${t})`),
+        onProgress: (d, t) => t > 8 && d < t && stageStart(`문항을 만드는 중 (${d}/${t})`),
+        onLive: setLive,
+        signal: ctrl.signal,
       });
       setResults(made);
       if (autoVerify) {
-        setStatus("검증 중… 다른 모델이 정답을 가린 채 풀고, 해설과 사실관계를 검수합니다.");
-        const checked = await verifyQuestions(p.subject, made, useSearch && searchable, (d, t) =>
-          setStatus(`검증 중… (${d}/${t})`),
-        );
+        stageStart("검증 중: 다른 모델이 정답을 가린 채 풀고, 해설·사실관계를 검수");
+        const checked = await verifyQuestions(p.subject, made, useSearch && searchable, undefined, {
+          onLive: setLive,
+          signal: ctrl.signal,
+        });
         setResults(checked);
       }
-      setStatus("");
     } catch (e) {
       setError(friendlyError(e));
-      setStatus("");
     } finally {
+      setStatus("");
+      setLive(null);
+      abortRef.current = null;
       setBusy(false);
     }
   }
@@ -282,8 +304,27 @@ export function GeneratePage(p: Props) {
 
       <section className="results">
         {status && (
-          <div className="status">
-            <span className="spinner" /> {status}
+          <div className="status live">
+            <span className="spinner" />
+            <div className="live-text">
+              <b>{status}</b>
+              <span>
+                {live?.phase === "writing"
+                  ? `AI가 작성하는 중… ${live.chars.toLocaleString("ko-KR")}자`
+                  : live?.phase === "thinking"
+                    ? "AI가 생각하는 중…"
+                    : "AI 응답을 기다리는 중…"}{" "}
+                · {Math.max(0, Math.round((Date.now() - startedAt) / 1000))}초
+              </span>
+              {Date.now() - startedAt > 40_000 && live?.phase !== "writing" && (
+                <small>생각을 오래 하는 모델은 1~2분 걸릴 수 있어요. 너무 길면 중지하고 더 가벼운 모델을 골라 보세요.</small>
+              )}
+            </div>
+            {abortRef.current && (
+              <button className="btn ghost small push" onClick={() => abortRef.current?.abort()}>
+                중지
+              </button>
+            )}
           </div>
         )}
         {error && <div className="alert">{error}</div>}

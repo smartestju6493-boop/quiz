@@ -18,7 +18,30 @@ function mockFetch(handler: (url: string, body: any, headers: any) => any) {
     for (const v of Object.values(init.headers || {})) if (/[^\x00-\xff]/.test(String(v))) throw new TypeError("non ISO-8859-1 header");
     calls.push({ url, body, headers: init.headers });
     const out = handler(url, body, init.headers);
-    return { ok: out.status ? out.status < 400 : true, status: out.status ?? 200, json: async () => out.json };
+    const ok = out.status ? out.status < 400 : true;
+    // 성공 응답은 실제 API 처럼 SSE 스트림으로 보낸다(나눠서 보내 조각 처리도 확인)
+    let sse = "";
+    if (ok && out.json) {
+      const j = out.json;
+      if (j.choices?.[0]?.message) {
+        const content: string = j.choices[0].message.content;
+        const half = Math.floor(content.length / 2);
+        sse =
+          `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(0, half) } }] })}\n\n` +
+          `: keep-alive\n\n` +
+          `data: ${JSON.stringify({ choices: [{ delta: { content: content.slice(half) }, finish_reason: "stop" }], usage: { prompt_tokens: 10, completion_tokens: 20 } })}\n\n` +
+          `data: [DONE]\n\n`;
+      } else sse = `data: ${JSON.stringify(j)}\r\n\r\n`;
+    }
+    const bytes = new TextEncoder().encode(sse);
+    const body2 = new ReadableStream({
+      start(c) {
+        c.enqueue(bytes.slice(0, 7));
+        c.enqueue(bytes.slice(7));
+        c.close();
+      },
+    });
+    return { ok, status: out.status ?? 200, json: async () => out.json, body: body2, headers: new Headers() };
   });
 }
 
@@ -36,7 +59,7 @@ describe("providers", () => {
     const qs = await generateQuestions({ subject: subj, topics, count: 3, difficulty: "9급 기본", formats: ["옳은 것"], avoidStems: [], extraRequest: "" });
     expect(qs).toHaveLength(3);
     expect(qs[0].options[0]).toBe("가");
-    expect(calls[0].url).toContain("gemini-3.8-flash:generateContent");
+    expect(calls[0].url).toContain("gemini-3.8-flash:streamGenerateContent?alt=sse");
     expect(calls[0].body.generationConfig.responseJsonSchema).toBeTruthy();
     const v = await verifyQuestions(subj, qs, true);
     const review = calls.find((c) => c.body.tools);
@@ -91,4 +114,35 @@ describe("Gemini 키 오류 안내", () => {
       ).rejects.toSatisfy((e: any) => friendlyError(e).includes(expectText));
     });
   }
+});
+
+describe("스트리밍·중지", () => {
+  it("진행 상황을 알리고, 중지하면 ABORTED 로 끝난다", async () => {
+    loadSettingsFor("u-stream");
+    connectProvider("gemini", "AIzaTEST");
+    // 응답이 끝나지 않는 스트림
+    (globalThis as any).fetch = vi.fn(async (_u: string, init: any) => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "{ questions:" }] } }] })}\n\n`));
+          init.signal.addEventListener("abort", () => c.error(new DOMException("aborted", "AbortError")));
+        },
+      }),
+    }));
+    const ctrl = new AbortController();
+    const seen: string[] = [];
+    const p = generateQuestions({
+      subject: subj, topics, count: 1, difficulty: "9급 기본", formats: ["옳은 것"], avoidStems: [], extraRequest: "",
+      onLive: (x) => seen.push(`${x.phase}:${x.chars}`),
+      signal: ctrl.signal,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    ctrl.abort();
+    await expect(p).rejects.toSatisfy((e: any) => friendlyError(e) === "중지했습니다.");
+    expect(seen).toContain("waiting:0");
+    expect(seen.some((x) => x.startsWith("writing:"))).toBe(true);
+  });
 });

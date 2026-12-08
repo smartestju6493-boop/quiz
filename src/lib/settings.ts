@@ -92,13 +92,13 @@ export function useAISettings(): AISettings {
 }
 
 /** 키 저장. 출제/검증 모델이 비어 있으면 이 제공자의 추천 모델로 채운다. */
-export function connectProvider(p: ProviderId, key: string) {
+export function connectProvider(p: ProviderId, key: string, picks?: { gen: string; review: string }) {
   const info = PROVIDERS[p];
   save({
     ...state,
     keys: { ...state.keys, [p]: key.trim() },
-    gen: state.gen && state.keys[state.gen.provider] ? state.gen : { provider: p, model: info.defaultGen },
-    review: state.review && state.keys[state.review.provider] ? state.review : { provider: p, model: info.defaultReview },
+    gen: state.gen && state.keys[state.gen.provider] ? state.gen : { provider: p, model: picks?.gen || info.defaultGen },
+    review: state.review && state.keys[state.review.provider] ? state.review : { provider: p, model: picks?.review || info.defaultReview },
   });
 }
 
