@@ -30,6 +30,7 @@ jobs:
         env:
           # 저장소 Settings › Secrets and variables › Actions › Variables 에 GOOGLE_CLIENT_ID 를 넣으세요(비밀값 아님)
           VITE_GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          VITE_CF_RELAY_URL: ${{ vars.CF_RELAY_URL }}
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:

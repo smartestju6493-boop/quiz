@@ -105,6 +105,11 @@ function geminiKeyHelp(e: ProviderError): string | null {
   const r = e.reason;
   const m = e.message;
   const site = `${location.origin}/*`;
+  if (r === "ACCESS_TOKEN_TYPE_UNSUPPORTED" || /ACCESS_TOKEN_TYPE_UNSUPPORTED|token type/i.test(m))
+    return (
+      "Google 이 이 ‘AQ.’ 형식 키를 이 요청에서 받아 주지 않았습니다(앱이 아닌 Google 쪽 응답). 키 자체는 정상일 수 있습니다. " +
+      "Google AI Studio(aistudio.google.com/apikey)에서 키를 새로 만들어 다시 연결하거나, 잠시 뒤 다시 시도하세요. 계속되면 다른 AI(Groq·Mistral 등)를 함께 연결해 두세요."
+    );
   if (r === "API_KEY_INVALID" || /API key not valid/i.test(m))
     return "Gemini 키가 올바르지 않습니다. 복사할 때 앞뒤가 잘리지 않았는지, 삭제된 키가 아닌지 확인하세요. 방금 만든 키라면 1~2분 뒤 다시 시도해 보세요.";
   if (r === "SERVICE_DISABLED" || /has not been used in project|is disabled/i.test(m))
@@ -136,6 +141,13 @@ export function friendlyError(e: unknown): string {
     if (e.reason === "TIMEOUT")
       return `${name} 응답이 너무 오래 걸려 중단했습니다(${e.message}). 문항 수를 줄이거나, ‘AI 연결’에서 더 가벼운 모델(Flash-Lite 계열)을 골라 보세요.`;
     const code = e.reason ? ` [${e.reason}]` : "";
+    if (e.reason === "NO_RELAY")
+      return "이 사이트에는 Cloudflare 중계 서버가 설정되지 않아 Cloudflare Workers AI 를 쓸 수 없습니다. 다른 AI 를 연결해 주세요.";
+    if (e.reason === "BAD_ACCOUNT" || e.reason === "BAD_TOKEN") return e.message;
+    if (e.provider === "cloudflare" && (e.status === 401 || e.status === 403 || /auth/i.test(e.message)))
+      return `Cloudflare 토큰이 올바르지 않거나 권한이 부족합니다. 토큰에 ‘Workers AI’(읽기) 권한이 있는지, 계정 ID가 토큰을 만든 계정과 같은지 확인하세요. (${e.message})`;
+    if (e.provider === "cloudflare" && e.daily)
+      return `Cloudflare 무료 하루 한도(10,000 뉴런)를 다 썼습니다. 오전 9시(UTC 자정)에 초기화됩니다. (${e.message})`;
     if (e.provider === "gemini") {
       const help = geminiKeyHelp(e);
       if (help) return `${help}${code}`;
@@ -143,7 +155,7 @@ export function friendlyError(e: unknown): string {
     if (e.status === 401 || e.status === 403 || /api key|invalid.*key|unauthori/i.test(e.message))
       return `${name} 키가 올바르지 않거나 만료되었습니다. ‘AI 연결’에서 다시 연결해 주세요. (${e.message})`;
     if (e.status === 429 || /quota|rate.?limit|RESOURCE_EXHAUSTED/i.test(e.message))
-      return `${name} 무료 사용량 한도에 도달했습니다. 잠시 후 다시 시도하거나, 문항 수를 줄이거나, ‘AI 연결’에서 다른 모델·제공자를 고르세요. (${e.message})`;
+      return `${name} 무료 사용량 한도에 도달했습니다. 잠시 후 다시 시도하거나, 문항 수를 줄이거나, ‘AI 연결’에서 다른 모델·제공자를 고르세요.${e.provider === "mistral" ? " Mistral 무료 플랜은 초당 1회만 요청할 수 있습니다." : ""} (${e.message})`;
     if (e.status === 402) return `${name} 크레딧이 부족합니다. 무료 모델([무료] 표시)을 고르거나 크레딧을 충전하세요.`;
     if (e.status === 404 || /not found|does not exist|not supported/i.test(e.message))
       return `${name}에서 선택한 모델을 찾을 수 없습니다. ‘AI 연결’에서 모델을 다시 고르세요. (${e.message})`;
@@ -158,7 +170,7 @@ function requireModel(kind: "gen" | "review"): { ref: ModelRef; key: string; lab
   const s = getSettings();
   const ref = s[kind];
   const key = ref ? s.keys[ref.provider] : undefined;
-  if (!ref || !key) throw new Error("AI가 연결되지 않았습니다. 상단 ‘AI 연결’에서 Gemini·OpenRouter·Groq 중 하나를 연결하세요.");
+  if (!ref || !key) throw new Error("AI가 연결되지 않았습니다. 상단 ‘AI 연결’에서 AI 하나(Gemini·OpenRouter·Groq·Mistral·Cloudflare)를 연결하세요.");
   return { ref, key, label: labelOf(ref) };
 }
 
@@ -422,7 +434,7 @@ export async function verifyQuestions(
   const quick = getSettings().verifyMode === "quick";
   const search = useSearch && PROVIDERS[rv.ref.provider].supportsSearch;
   // 분당 토큰 제한이 빡빡하면 블라인드 풀이와 검수를 동시에 보내지 않고 차례로 보낸다
-  const tight = tokenBudget(rv.ref.provider) < Infinity;
+  const tight = tokenBudget(rv.ref.provider) < Infinity || !!PROVIDERS[rv.ref.provider].sequential;
   const size = batchSize(rv.ref.provider);
   const results = new Map<string, Question>();
   const queue: Question[][] = [];

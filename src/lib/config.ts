@@ -3,7 +3,7 @@
  * - 사이트: GitHub Pages(정적 파일)
  * - 로그인: Google 계정(OAuth) — 배포자는 Google Cloud 에서 OAuth 클라이언트 ID 하나만 만든다
  * - 저장: 각 사용자 본인의 Google Drive
- * - AI: 각 사용자가 연결한 본인 계정(Gemini·OpenRouter·Groq)
+ * - AI: 각 사용자가 연결한 본인 계정(Gemini·OpenRouter·Groq·Mistral·Cloudflare)
  */
 const env = import.meta.env;
 
@@ -16,3 +16,6 @@ export const isConfigured = Boolean(GOOGLE_CLIENT_ID);
 
 /** Drive 에 만들 폴더 이름 */
 export const DRIVE_FOLDER_NAME = "공무원 시험 문제 생성기";
+
+/** Cloudflare Workers AI 중계 Worker 주소(배포자가 설정, 없으면 Cloudflare 연결 비활성) */
+export const CF_RELAY_URL: string = env.VITE_CF_RELAY_URL || "";

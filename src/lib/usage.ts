@@ -49,11 +49,15 @@ export const RESET_TZ: Record<ProviderId, string> = {
   gemini: "America/Los_Angeles", // Gemini 일일 한도는 태평양 시간 자정에 초기화
   openrouter: "UTC", // OpenRouter 무료 모델 일일 한도는 UTC 기준
   groq: "UTC",
+  mistral: "UTC",
+  cloudflare: "UTC", // 무료 10,000 뉴런은 UTC 자정에 초기화
 };
 export const RESET_LABEL: Record<ProviderId, string> = {
   gemini: "매일 오후 4~5시(태평양 자정)",
   openrouter: "매일 오전 9시(UTC 자정)",
   groq: "UTC 기준(추정)",
+  mistral: "월 단위 한도(초당 1회 제한)",
+  cloudflare: "매일 오전 9시(UTC 자정)",
 };
 /** 기본 하루 요청 한도(모르면 undefined) */
 export const DEFAULT_LIMIT: Partial<Record<ProviderId, number>> = { groq: 1000, openrouter: 50 };
@@ -238,7 +242,7 @@ export function dailySeries(s: UsageState, days: number, tz = "Asia/Seoul", now 
     const day = dayKey(t, tz);
     if (idx.has(day)) continue;
     const [, mm, dd] = day.split("-");
-    const b: DayBucket = { day, label: `${+mm}/${+dd}`, byProvider: { gemini: 0, openrouter: 0, groq: 0 }, total: 0 };
+    const b: DayBucket = { day, label: `${+mm}/${+dd}`, byProvider: { gemini: 0, openrouter: 0, groq: 0, mistral: 0, cloudflare: 0 }, total: 0 };
     idx.set(day, b);
     out.push(b);
   }

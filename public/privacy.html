@@ -50,14 +50,21 @@
   <h2>3. AI 서비스로 보내는 내용</h2>
   <p>
     사용자가 문제 생성·검증을 실행하면, 출제 범위·지시문·생성된 문항 내용이 <b>사용자가 연결한 AI 서비스</b>(Google Gemini,
-    OpenRouter, Groq 중 사용자가 고른 곳)로 <b>사용자 본인의 API 키</b>를 사용해 브라우저에서 직접 전송됩니다. 앱 운영자를 거치지
-    않습니다. 해당 요청에는 각 서비스의 개인정보처리방침이 적용됩니다.
+    OpenRouter, Groq, Mistral AI, Cloudflare Workers AI 중 사용자가 고른 곳)로 <b>사용자 본인의 API 키</b>를 사용해 브라우저에서 직접
+    전송됩니다. 앱 운영자를 거치지 않습니다. 해당 요청에는 각 서비스의 개인정보처리방침이 적용됩니다.
+  </p>
+  <p>
+    예외: Cloudflare Workers AI 는 브라우저 직접 호출을 막고 있어, 운영자가 Cloudflare 에 올린 중계 Worker 를 거쳐 전달됩니다. 중계 Worker 는
+    요청과 토큰을 그대로 전달만 하며 저장하거나 기록하지 않습니다(소스: 저장소의 relay/cloudflare-ai-relay.js). Mistral AI 무료 플랜으로 보낸
+    요청은 Mistral 의 모델 학습에 쓰일 수 있습니다.
   </p>
   <ul>
     <li><a href="https://policies.google.com/privacy" target="_blank" rel="noreferrer">Google 개인정보처리방침</a> ·
       <a href="https://ai.google.dev/gemini-api/terms" target="_blank" rel="noreferrer">Gemini API 약관</a></li>
     <li><a href="https://openrouter.ai/privacy" target="_blank" rel="noreferrer">OpenRouter 개인정보처리방침</a></li>
     <li><a href="https://groq.com/privacy-policy" target="_blank" rel="noreferrer">Groq 개인정보처리방침</a></li>
+    <li><a href="https://legal.mistral.ai/terms/privacy-policy" target="_blank" rel="noreferrer">Mistral AI 개인정보처리방침</a></li>
+    <li><a href="https://www.cloudflare.com/privacypolicy/" target="_blank" rel="noreferrer">Cloudflare 개인정보처리방침</a></li>
   </ul>
   <p>문항에 개인정보를 입력하지 마세요. 앱은 시험 문제 외의 개인정보를 AI 서비스로 보내지 않습니다.</p>
 

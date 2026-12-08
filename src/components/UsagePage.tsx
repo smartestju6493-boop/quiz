@@ -16,12 +16,14 @@ import {
 } from "../lib/usage";
 import { DEMO_MODE } from "../lib/config";
 
-const ORDER: ProviderId[] = ["gemini", "openrouter", "groq"];
-/** 제공자 색(범주형 1~3번 슬롯, 고정 순서) */
+const ORDER: ProviderId[] = ["gemini", "openrouter", "groq", "mistral", "cloudflare"];
+/** 제공자 색(범주형 1~5번 슬롯, 고정 순서) */
 export const SERIES_VAR: Record<ProviderId, string> = {
   gemini: "var(--series-1)",
   openrouter: "var(--series-2)",
   groq: "var(--series-3)",
+  mistral: "var(--series-4)",
+  cloudflare: "var(--series-5)",
 };
 const nf = new Intl.NumberFormat("ko-KR");
 
@@ -66,7 +68,7 @@ export function UsagePage() {
         <div>
           <h2>사용량</h2>
           <p className="dim">
-            AI 요청은 연결한 본인 계정의 한도에서 차감됩니다. OpenRouter는 실시간으로 조회하고, Gemini·Groq는 이 브라우저에서 보낸
+            AI 요청은 연결한 본인 계정의 한도에서 차감됩니다. OpenRouter는 실시간으로 조회하고, Gemini·Groq·Mistral·Cloudflare는 이 브라우저에서 보낸
             요청을 세어 계산합니다(다른 기기·다른 앱에서 쓴 양은 포함되지 않음).
           </p>
         </div>

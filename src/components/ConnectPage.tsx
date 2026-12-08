@@ -1,12 +1,24 @@
 import { useEffect, useState } from "react";
 import { friendlyError } from "../lib/ai";
-import { DEMO_MODE } from "../lib/config";
-import { listModels, pickDefaults, PROVIDERS, startOpenRouterLogin, type ModelOption, type ProviderId } from "../lib/providers";
+import { CF_RELAY_URL, DEMO_MODE } from "../lib/config";
+import {
+  listModels,
+  pickDefaults,
+  PROVIDER_ORDER,
+  PROVIDERS,
+  startOpenRouterLogin,
+  visibleModels,
+  type ModelOption,
+  type ProviderId,
+} from "../lib/providers";
 import { connectProvider, disconnectProvider, isReady, setAutoFallback, setModel, setSyncKeys, useAISettings } from "../lib/settings";
 
-const ORDER: ProviderId[] = ["gemini", "openrouter", "groq"];
+const ORDER = PROVIDER_ORDER;
 
-const mask = (k: string) => (k.length > 12 ? `${k.slice(0, 6)}…${k.slice(-4)}` : "••••");
+const mask = (k: string) => {
+  const t = k.includes(":") ? k.slice(k.indexOf(":") + 1) : k; // Cloudflare: 계정ID:토큰
+  return t.length > 12 ? `${t.slice(0, 6)}…${t.slice(-4)}` : "••••";
+};
 
 interface Props {
   onDone?: () => void;
@@ -48,7 +60,7 @@ export function ConnectPage({ onDone, firstRun, notice }: Props) {
       <div className="connect-head">
         <h2>{firstRun ? "마지막 단계: AI 연결하기" : "AI 연결"}</h2>
         <p>
-          문제를 만들고 검증할 AI를 <b>본인 계정</b>으로 연결합니다. 셋 중 하나만 연결해도 됩니다. 이 사이트에는 서버가 없어서 키는
+          문제를 만들고 검증할 AI를 <b>본인 계정</b>으로 연결합니다. 이 중 하나만 연결해도 됩니다. 이 사이트에는 서버가 없어서 키는
           어디로도 보내지지 않고, 사용량은 본인 계정의 무료 한도에서 차감됩니다.
         </p>
         <label className="check">
@@ -112,6 +124,14 @@ export function ConnectPage({ onDone, firstRun, notice }: Props) {
   );
 }
 
+const STEP2: Record<ProviderId, string> = {
+  gemini: "‘API 키 만들기(Create API key)’를 누르고 만들어진 키를 복사합니다. ‘AQ.’로 시작해도 정상입니다.",
+  openrouter: "‘Create Key’를 누르고 만들어진 키를 복사합니다.",
+  groq: "‘Create API Key’를 누르고 만들어진 키를 복사합니다.",
+  mistral: "‘Create new key’를 누르고 만들어진 키를 복사합니다(만든 직후에만 보입니다).",
+  cloudflare: "‘토큰 생성 › Workers AI’ 템플릿으로 토큰을 만들고, 대시보드 오른쪽의 ‘계정 ID’도 복사합니다.",
+};
+
 function ProviderCard({
   id,
   apiKey,
@@ -125,16 +145,24 @@ function ProviderCard({
 }) {
   const info = PROVIDERS[id];
   const [input, setInput] = useState("");
+  const [account, setAccount] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [manual, setManual] = useState(id !== "openrouter");
 
+  const noRelay = id === "cloudflare" && !CF_RELAY_URL && !DEMO_MODE;
+
   async function connect(raw: string) {
-    const key = raw.trim();
+    // 키 앞글자 형식은 검사하지 않는다(Gemini 새 키는 ‘AQ.’로 시작하는 등 형식이 바뀔 수 있음). 실제 확인은 서버 응답으로 한다.
+    let key = raw.trim().replace(/^["'\s]+|["'\s]+$/g, "");
     setErr("");
-    if (!key) return setErr("키를 붙여넣어 주세요.");
-    if (!key.startsWith(info.keyPrefix) && !DEMO_MODE)
-      return setErr(`${info.name} 키는 보통 ‘${info.keyPrefix}’ 로 시작합니다. 다른 서비스의 키가 아닌지 확인하세요.`);
+    if (!key) return setErr(id === "cloudflare" ? "API 토큰을 붙여넣어 주세요." : "키를 붙여넣어 주세요.");
+    if (/\s/.test(key)) return setErr("키 중간에 공백이나 줄바꿈이 섞여 있습니다. 키만 다시 복사해 주세요.");
+    if (id === "cloudflare") {
+      const acc = account.trim();
+      if (!/^[0-9a-f]{32}$/i.test(acc) && !DEMO_MODE) return setErr("계정 ID(32자리 영문·숫자)를 먼저 넣어 주세요.");
+      key = `${acc}:${key}`;
+    }
     setBusy(true);
     try {
       let picks: { gen: string; review: string } | undefined;
@@ -194,25 +222,38 @@ function ProviderCard({
               )}
             </div>
           )}
-          {manual && (
+          {noRelay && (
+            <div className="alert">
+              이 사이트에는 아직 Cloudflare 중계 서버가 설정되지 않았습니다. Cloudflare 는 브라우저에서 직접 부르는 것을 막아 두어서, 배포자가
+              중계 Worker 를 한 번 올려야 쓸 수 있습니다(README의 ‘Cloudflare 중계’ 참고).
+            </div>
+          )}
+          {manual && !noRelay && (
             <ol className="steps">
               <li>
                 <a className="btn ghost small" href={info.keyPage} target="_blank" rel="noreferrer">
-                  {id === "gemini" ? "Google AI Studio 열기 ↗" : id === "groq" ? "Groq 콘솔 열기 ↗" : "OpenRouter 키 페이지 ↗"}
+                  {info.keyPageLabel}
                 </a>
                 {id !== "openrouter" && <span className="dim"> {info.signupNote}</span>}
               </li>
+              <li>{STEP2[id]}</li>
               <li>
-                {id === "gemini"
-                  ? "‘API 키 만들기(Create API key)’를 누르고 만들어진 키를 복사합니다."
-                  : "‘Create API Key’를 누르고 만들어진 키를 복사합니다."}
-              </li>
-              <li>
+                {id === "cloudflare" && (
+                  <input
+                    className="account-input"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="계정 ID (32자리)"
+                    value={account}
+                    onChange={(e) => setAccount(e.target.value)}
+                  />
+                )}
                 <div className="key-input">
                   <input
                     type="password"
                     autoComplete="off"
-                    placeholder={`${info.keyPrefix}… 키 붙여넣기`}
+                    spellCheck={false}
+                    placeholder={info.keyHint}
                     value={input}
                     onChange={(e) => setInput(e.target.value)}
                     onKeyDown={(e) => e.key === "Enter" && connect(input)}
@@ -258,29 +299,20 @@ function ModelSelect(p: {
           }}
         >
           {p.connected.map((prov) => {
-            const list = p.models[prov] ?? [];
-            const ids = new Set(list.map((m) => m.id));
-            const extras = [PROVIDERS[prov].defaultGen, PROVIDERS[prov].defaultReview, p.value?.provider === prov ? p.value.model : ""]
-              .filter((x) => x && !ids.has(x))
-              .filter((x, i, a) => a.indexOf(x) === i);
+            const rec = visibleModels(prov, p.models[prov]);
+            const cur = p.value?.provider === prov && !rec.some((m) => m.id === p.value!.model) ? p.value.model : "";
             return (
               <optgroup key={prov} label={PROVIDERS[prov].name}>
-                {extras.map((m) => (
-                  <option key={m} value={`${prov}|${m}`}>
-                    {m}
-                    {m === PROVIDERS[prov].defaultGen || m === PROVIDERS[prov].defaultReview ? " (추천)" : ""}
-                  </option>
-                ))}
-                {list.map((m) => (
+                {rec.map((m) => (
                   <option key={m.id} value={`${prov}|${m.id}`}>
-                    {m.label}
-                    {m.id === PROVIDERS[prov].defaultGen || m.id === PROVIDERS[prov].defaultReview ? " (추천)" : ""}
+                    {m.label} — {m.note}
                   </option>
                 ))}
+                {cur && <option value={`${prov}|${cur}`}>{cur} (직접 입력)</option>}
               </optgroup>
             );
           })}
-          <option value="__custom">모델 ID 직접 입력…</option>
+          <option value="__custom">다른 모델 ID 직접 입력…</option>
         </select>
       ) : (
         <CustomModel connected={p.connected} onDone={(ref) => (p.onChange(ref), setCustom(false))} onCancel={() => setCustom(false)} />

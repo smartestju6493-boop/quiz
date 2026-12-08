@@ -4,20 +4,39 @@
  * (배포자 서버·Firebase 를 거치지 않으므로 배포자의 한도·요금을 쓰지 않는다)
  */
 
+import { CF_RELAY_URL } from "./config";
 import { captureGroqHeaders, recordUsage, type Purpose } from "./usage";
 
-export type ProviderId = "gemini" | "openrouter" | "groq";
+export type ProviderId = "gemini" | "openrouter" | "groq" | "mistral" | "cloudflare";
+type OpenAIish = Exclude<ProviderId, "gemini">;
+
+/** 화면에 보여 줄 추천 모델(가성비 위주로 몇 개만) */
+export interface RecommendedModel {
+  id: string;
+  label: string;
+  note: string;
+  role: "gen" | "review" | "light";
+}
 
 export interface ProviderInfo {
   id: ProviderId;
   name: string;
   tagline: string;
-  keyPrefix: string;
+  /** 키 입력란 안내(형식 검사는 하지 않는다: 키 형식은 바뀔 수 있다) */
+  keyHint: string;
   keyPage: string;
+  keyPageLabel: string;
   signupNote: string;
   supportsSearch: boolean;
   defaultGen: string;
   defaultReview: string;
+  recommended: RecommendedModel[];
+  /** 요청을 동시에 보내지 않는다(초당 요청 제한·분당 토큰 제한이 빡빡한 제공자) */
+  sequential?: boolean;
+  /** 한도 초과 시 대기 시간을 알려 주지 않으면 이만큼 기다린다 */
+  defaultRetryMs?: number;
+  /** Cloudflare: 계정 ID + API 토큰 */
+  needsAccount?: boolean;
 }
 
 export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
@@ -25,53 +44,122 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     id: "gemini",
     name: "Google Gemini",
     tagline: "구글 계정으로 무료 키 발급 · 한국어 품질 좋음 · 검색으로 법령 확인 가능",
-    keyPrefix: "AIza",
+    keyHint: "AQ.… 또는 AIza… 키 붙여넣기",
     keyPage: "https://aistudio.google.com/apikey",
+    keyPageLabel: "Google AI Studio 열기 ↗",
     signupNote:
-      "로그인한 구글 계정으로 Google AI Studio 에서 바로 키를 만들 수 있습니다. 카드 등록이 필요 없습니다. Google Cloud 콘솔에서 따로 만든 키는 API 사용 설정·키 제한을 직접 맞춰야 하니, AI Studio 에서 만드는 것을 권장합니다.",
+      "로그인한 구글 계정으로 Google AI Studio 에서 바로 키를 만들 수 있습니다. 카드 등록이 필요 없습니다. 새 키는 ‘AQ.’로 시작하는 것이 정상입니다.",
     supportsSearch: true,
     defaultGen: "gemini-3.8-flash",
     defaultReview: "gemini-3.6-flash",
+    recommended: [
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", note: "출제 추천 · 무료 한도", role: "gen" },
+      { id: "gemini-3.6-flash", label: "Gemini 3.6 Flash", note: "검증 추천 · 무료 한도", role: "review" },
+      { id: "gemini-3.5-flash-lite", label: "Gemini 3.5 Flash-Lite", note: "가장 가볍고 빠름", role: "light" },
+    ],
   },
   openrouter: {
     id: "openrouter",
     name: "OpenRouter",
-    tagline: "버튼 한 번으로 연결 · 여러 회사 모델 선택 · 무료 모델은 하루 요청 수 제한",
-    keyPrefix: "sk-or-",
+    tagline: "버튼 한 번으로 연결 · 여러 회사 모델 · 무료 모델은 하루 요청 수 제한",
+    keyHint: "sk-or-… 키 붙여넣기",
     keyPage: "https://openrouter.ai/settings/keys",
+    keyPageLabel: "OpenRouter 키 페이지 ↗",
     signupNote: "OpenRouter 에 구글 계정으로 가입·로그인하고 ‘허용’을 누르면 키가 자동으로 연결됩니다.",
     supportsSearch: false,
     defaultGen: "google/gemma-4-31b-it:free",
     defaultReview: "nvidia/nemotron-3-ultra-550b-a55b:free",
+    recommended: [
+      { id: "google/gemma-4-31b-it:free", label: "Gemma 4 31B (무료)", note: "출제 추천 · 무료, 하루 50회", role: "gen" },
+      { id: "nvidia/nemotron-3-ultra-550b-a55b:free", label: "Nemotron 3 Ultra (무료)", note: "검증 추천 · 무료, 하루 50회", role: "review" },
+      { id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash", note: "유료 가성비 · 100만 토큰 $0.02/$0.20", role: "gen" },
+      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B", note: "유료 · 100만 토큰 $0.09/$0.36", role: "review" },
+    ],
   },
   groq: {
     id: "groq",
     name: "Groq",
-    tagline: "매우 빠름 · 무료 플랜 · 오픈 모델 중심",
-    keyPrefix: "gsk_",
+    tagline: "매우 빠름 · 무료 플랜 · 분당 토큰 제한이 빡빡함",
+    keyHint: "gsk_… 키 붙여넣기",
     keyPage: "https://console.groq.com/keys",
+    keyPageLabel: "Groq 콘솔 열기 ↗",
     signupNote: "Groq 콘솔에 구글 계정으로 가입한 뒤 ‘Create API Key’ 로 키를 만들어 붙여넣으세요.",
     supportsSearch: false,
-    defaultGen: "openai/gpt-oss-120b",
-    defaultReview: "qwen/qwen3.8-27b",
+    defaultGen: "qwen/qwen3.8-27b",
+    defaultReview: "openai/gpt-oss-120b",
+    sequential: true,
+    recommended: [
+      { id: "qwen/qwen3.8-27b", label: "Qwen 3.8 27B", note: "출제 추천 · 무료 플랜", role: "gen" },
+      { id: "openai/gpt-oss-120b", label: "GPT-OSS 120B", note: "검증 추천 · 무료 플랜", role: "review" },
+      { id: "openai/gpt-oss-20b", label: "GPT-OSS 20B", note: "가장 가볍고 빠름", role: "light" },
+    ],
+  },
+  mistral: {
+    id: "mistral",
+    name: "Mistral AI",
+    tagline: "무료 플랜(초당 1회) · 유럽 모델 · 한국어 무난",
+    keyHint: "Mistral API 키 붙여넣기",
+    keyPage: "https://console.mistral.ai/api-keys",
+    keyPageLabel: "Mistral 콘솔 열기 ↗",
+    signupNote:
+      "Mistral 콘솔에서 무료 Experiment 플랜을 켠 뒤 API 키를 만드세요. 무료 플랜의 요청은 Mistral 모델 학습에 쓰일 수 있습니다.",
+    supportsSearch: false,
+    defaultGen: "mistral-small-latest",
+    defaultReview: "mistral-large-latest",
+    sequential: true,
+    defaultRetryMs: 1500,
+    recommended: [
+      { id: "mistral-small-latest", label: "Mistral Small", note: "출제 추천 · 유료 시 100만 토큰 $0.10/$0.30", role: "gen" },
+      { id: "mistral-large-latest", label: "Mistral Large", note: "검증 추천 · 고성능", role: "review" },
+      { id: "ministral-8b-latest", label: "Ministral 8B", note: "가장 가볍고 빠름", role: "light" },
+    ],
+  },
+  cloudflare: {
+    id: "cloudflare",
+    name: "Cloudflare Workers AI",
+    tagline: "하루 10,000 뉴런 무료 · 오픈 모델 · 계정 ID + 토큰",
+    keyHint: "API 토큰 붙여넣기",
+    keyPage: "https://dash.cloudflare.com/profile/api-tokens",
+    keyPageLabel: "Cloudflare 토큰 만들기 ↗",
+    signupNote:
+      "Cloudflare 대시보드 › 내 프로필 › API 토큰에서 ‘Workers AI’ 템플릿으로 토큰을 만들고, 대시보드 오른쪽의 계정 ID와 함께 넣으세요.",
+    supportsSearch: false,
+    defaultGen: "@cf/google/gemma-4-26b-a4b-it",
+    defaultReview: "@cf/openai/gpt-oss-120b",
+    needsAccount: true,
+    recommended: [
+      { id: "@cf/google/gemma-4-26b-a4b-it", label: "Gemma 4 26B", note: "출제 추천 · 저렴", role: "gen" },
+      { id: "@cf/openai/gpt-oss-120b", label: "GPT-OSS 120B", note: "검증 추천", role: "review" },
+      { id: "@cf/openai/gpt-oss-20b", label: "GPT-OSS 20B", note: "가볍고 저렴", role: "light" },
+    ],
   },
 };
 
-/** 연결된 키에서 실제로 쓸 수 있는 모델 중에서 출제·검증 기본값을 고른다(가능하면 서로 다른 모델). */
-const PREFERRED: Partial<Record<ProviderId, { gen: string[]; review: string[] }>> = {
-  gemini: {
-    gen: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-    review: ["gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
-  },
-};
-export function pickDefaults(p: ProviderId, available: { id: string }[]): { gen: string; review: string } {
+export const PROVIDER_ORDER: ProviderId[] = ["gemini", "openrouter", "groq", "mistral", "cloudflare"];
+
+/** 추천 모델 중 이 키로 실제 쓸 수 있는 것(목록을 못 받았으면 추천 전체) */
+export function visibleModels(p: ProviderId, available?: { id: string }[]): RecommendedModel[] {
+  const rec = PROVIDERS[p].recommended;
+  if (!available?.length) return rec;
   const ids = new Set(available.map((m) => m.id));
-  const pref = PREFERRED[p];
+  const ok = rec.filter((m) => ids.has(m.id));
+  return ok.length ? ok : rec;
+}
+
+/** 추천 모델 중에서 출제·검증 기본값을 고른다(가능하면 서로 다른 모델). */
+export function pickDefaults(p: ProviderId, available: { id: string }[]): { gen: string; review: string } {
+  const vis = visibleModels(p, available);
   const info = PROVIDERS[p];
-  if (!pref || !ids.size) return { gen: info.defaultGen, review: info.defaultReview };
-  const gen = pref.gen.find((m) => ids.has(m)) || (ids.has(info.defaultGen) ? info.defaultGen : [...ids][0]);
-  const review = pref.review.find((m) => ids.has(m) && m !== gen) || pref.review.find((m) => ids.has(m)) || gen;
+  const gen = (vis.find((m) => m.role === "gen") ?? vis[0])?.id ?? info.defaultGen;
+  const review =
+    vis.find((m) => m.role === "review" && m.id !== gen)?.id ?? vis.find((m) => m.id !== gen)?.id ?? gen;
   return { gen, review };
+}
+
+/** Cloudflare 키는 ‘계정ID:토큰’ 으로 저장한다 */
+export function parseCloudflareKey(key: string): { account: string; token: string } {
+  const i = key.indexOf(":");
+  return i < 0 ? { account: "", token: key } : { account: key.slice(0, i).trim(), token: key.slice(i + 1).trim() };
 }
 
 export interface ModelRef {
@@ -118,13 +206,30 @@ function durationMs(v: unknown): number | undefined {
 }
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
-const OPENAI_BASE: Record<"openrouter" | "groq", string> = {
-  openrouter: "https://openrouter.ai/api/v1",
-  groq: "https://api.groq.com/openai/v1",
-};
 
-function openAIHeaders(provider: "openrouter" | "groq", key: string): Record<string, string> {
-  const h: Record<string, string> = { Authorization: `Bearer ${key}`, "Content-Type": "application/json" };
+/** Cloudflare API 는 브라우저 직접 호출(CORS)을 막으므로 배포자가 올린 중계 Worker 를 거친다 */
+function cfRelay(): string {
+  if (!CF_RELAY_URL)
+    throw new ProviderError("cloudflare", 0, "Cloudflare 중계 주소가 설정되지 않았습니다.", "NO_RELAY");
+  return CF_RELAY_URL.replace(/\/+$/, "");
+}
+
+function openAIBase(provider: OpenAIish, key: string): string {
+  switch (provider) {
+    case "openrouter":
+      return "https://openrouter.ai/api/v1";
+    case "groq":
+      return "https://api.groq.com/openai/v1";
+    case "mistral":
+      return "https://api.mistral.ai/v1";
+    case "cloudflare":
+      return `${cfRelay()}/client/v4/accounts/${parseCloudflareKey(key).account}/ai/v1`;
+  }
+}
+
+function openAIHeaders(provider: OpenAIish, key: string): Record<string, string> {
+  const token = provider === "cloudflare" ? parseCloudflareKey(key).token : key;
+  const h: Record<string, string> = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
   if (provider === "openrouter") {
     h["HTTP-Referer"] = location.origin;
     // 헤더에는 한글을 넣을 수 없다(ISO-8859-1 제한)
@@ -141,7 +246,13 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
   let daily = false;
   try {
     const j = await res.json();
-    msg = j?.error?.message || j?.error?.metadata?.raw || JSON.stringify(j).slice(0, 300);
+    msg =
+      j?.error?.message ||
+      j?.error?.metadata?.raw ||
+      j?.errors?.[0]?.message ||
+      (typeof j?.message === "string" ? j.message : "") ||
+      (typeof j?.detail === "string" ? j.detail : "") ||
+      JSON.stringify(j).slice(0, 300);
     const details: Record<string, unknown>[] = j?.error?.details || [];
     for (const d of details) {
       if (!reason && typeof d.reason === "string") {
@@ -159,7 +270,7 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
   if (!retryAfterMs && ra > 0) retryAfterMs = ra * 1000;
   const reset = Number(res.headers?.get?.("x-ratelimit-reset"));
   if (!retryAfterMs && reset > Date.now()) retryAfterMs = reset - Date.now();
-  if (/per ?day|daily|requests per day/i.test(msg)) daily = true;
+  if (/per ?day|daily|requests per day|neurons?/i.test(msg)) daily = true;
   const after = /try again in ([\d.hms]+)/i.exec(msg);
   if (!retryAfterMs && after) retryAfterMs = groqDurationMs(after[1]);
   if (/tokens per day|requests per day|\(TPD\)|\(RPD\)/i.test(msg)) daily = true;
@@ -168,6 +279,7 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
   if (tpm) tpmLimit[provider] = Number(tpm[1]);
   if (!reason && /tokens per minute/i.test(msg)) reason = "TPM";
   const err = new ProviderError(provider, res.status, msg, reason, meta);
+  if (!retryAfterMs && res.status === 429) retryAfterMs = PROVIDERS[provider].defaultRetryMs;
   err.retryAfterMs = retryAfterMs;
   err.daily = daily;
   err.tooLarge = tooLarge;
@@ -177,43 +289,39 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
 /** 연결 확인 겸 모델 목록 조회 */
 export async function listModels(provider: ProviderId, key: string): Promise<ModelOption[]> {
   if (provider === "gemini") {
-    const res = await fetch(`${GEMINI_BASE}/models?pageSize=200`, { headers: { "x-goog-api-key": key } });
+    const res = await fetch(`${GEMINI_BASE}/models?pageSize=200`, { headers: { "x-goog-api-key": key.trim() } });
     if (!res.ok) throw await readError(provider, res);
     const j = await res.json();
     return (j.models || [])
-      .filter((m: { supportedGenerationMethods?: string[]; name: string }) =>
-        m.supportedGenerationMethods?.includes("generateContent") && /gemini|gemma/.test(m.name) && !/image|tts|audio|live|embedding/.test(m.name),
-      )
-      .map((m: { name: string; displayName?: string }) => {
-        const id = m.name.replace(/^models\//, "");
-        return { id, label: m.displayName ? `${m.displayName} (${id})` : id };
-      });
+      .filter((m: { supportedGenerationMethods?: string[]; name: string }) => m.supportedGenerationMethods?.includes("generateContent"))
+      .map((m: { name: string }) => ({ id: m.name.replace(/^models\//, ""), label: m.name }));
   }
   if (provider === "openrouter") {
     // 모델 목록은 공개 API. 키 유효성은 /key 로 따로 확인
-    const [modelsRes, keyRes] = await Promise.all([
-      fetch(`${OPENAI_BASE.openrouter}/models`),
-      fetch(`${OPENAI_BASE.openrouter}/key`, { headers: openAIHeaders("openrouter", key) }),
-    ]);
+    const base = openAIBase("openrouter", key);
+    const [modelsRes, keyRes] = await Promise.all([fetch(`${base}/models`), fetch(`${base}/key`, { headers: openAIHeaders("openrouter", key) })]);
     if (!keyRes.ok) throw await readError(provider, keyRes);
     if (!modelsRes.ok) throw await readError(provider, modelsRes);
-    const j = await modelsRes.json();
-    const list: ModelOption[] = (j.data || [])
-      .filter((m: { architecture?: { output_modalities?: string[] } }) =>
-        (m.architecture?.output_modalities ?? ["text"]).includes("text"),
-      )
-      .map((m: { id: string; name?: string; pricing?: { prompt?: string; completion?: string } }) => {
-        const free = m.id.endsWith(":free") || (m.pricing?.prompt === "0" && m.pricing?.completion === "0");
-        return { id: m.id, label: `${free ? "[무료] " : ""}${m.name || m.id}`, free };
-      });
-    return list.sort((a, b) => Number(!!b.free) - Number(!!a.free) || a.label.localeCompare(b.label));
+    return ((await modelsRes.json()).data || []).map((m: { id: string }) => ({ id: m.id, label: m.id }));
   }
-  const res = await fetch(`${OPENAI_BASE.groq}/models`, { headers: openAIHeaders("groq", key) });
+  if (provider === "cloudflare") {
+    const { account, token } = parseCloudflareKey(key);
+    if (!/^[0-9a-f]{32}$/i.test(account)) throw new ProviderError("cloudflare", 400, "계정 ID는 32자리 영문·숫자입니다.", "BAD_ACCOUNT");
+    if (!token) throw new ProviderError("cloudflare", 400, "API 토큰을 넣어 주세요.", "BAD_TOKEN");
+    const res = await fetch(`${cfRelay()}/client/v4/accounts/${account}/ai/models/search?task=Text%20Generation&per_page=200`, {
+      headers: openAIHeaders("cloudflare", key),
+    });
+    if (!res.ok) throw await readError(provider, res);
+    return ((await res.json()).result || []).map((m: { name: string }) => ({ id: m.name, label: m.name }));
+  }
+  const res = await fetch(`${openAIBase(provider, key)}/models`, { headers: openAIHeaders(provider, key) });
   if (!res.ok) throw await readError(provider, res);
-  const j = await res.json();
-  return (j.data || [])
-    .filter((m: { id: string }) => !/whisper|tts|orpheus|guard|safeguard/.test(m.id))
-    .map((m: { id: string }) => ({ id: m.id, label: m.id }));
+  const ids: string[] = [];
+  for (const m of (await res.json()).data || []) {
+    ids.push(m.id);
+    for (const a of m.aliases || []) ids.push(a); // Mistral: *-latest 별칭
+  }
+  return [...new Set(ids)].map((id) => ({ id, label: id }));
 }
 
 export interface ChatRequest {
@@ -335,7 +443,20 @@ export interface ChatResult {
 }
 
 /** 모든 AI 호출의 입구. 성공·실패 모두 사용량에 기록한다. */
+/** 초당 요청 제한이 있는 제공자(Mistral 무료: 초당 1회)는 요청 시작 간격을 벌린다 */
+const MIN_GAP_MS: Partial<Record<ProviderId, number>> = { mistral: 1100 };
+const nextSlot: Partial<Record<ProviderId, number>> = {};
+async function waitTurn(p: ProviderId) {
+  const gap = MIN_GAP_MS[p];
+  if (!gap) return;
+  const now = Date.now();
+  const at = Math.max(now, nextSlot[p] ?? 0);
+  nextSlot[p] = at + gap;
+  if (at > now) await new Promise((r) => setTimeout(r, at - now));
+}
+
 export async function chat(ref: ModelRef, key: string, req: ChatRequest): Promise<ChatResult> {
+  await waitTurn(ref.provider);
   const base = { t: Date.now(), p: ref.provider, m: ref.model, k: req.purpose };
   try {
     const r =
@@ -411,7 +532,7 @@ async function geminiChat(model: string, key: string, req: ChatRequest, structur
 }
 
 async function openAIChat(
-  provider: "openrouter" | "groq",
+  provider: OpenAIish,
   model: string,
   key: string,
   req: ChatRequest,
@@ -433,6 +554,8 @@ async function openAIChat(
   };
   if (structured && req.schema) body.response_format = { type: "json_object" };
   if (req.maxOutputTokens) body[provider === "groq" ? "max_completion_tokens" : "max_tokens"] = req.maxOutputTokens;
+  else if (provider === "cloudflare") body.max_tokens = 8192; // Workers AI 기본값(256)으로는 문제가 잘린다
+  if (provider === "cloudflare") body.stream_options = { include_usage: true };
   if (provider === "groq" && model.startsWith("openai/gpt-oss")) {
     // 생각(추론) 토큰도 분당 한도에 들어가므로 짧게
     body.reasoning_effort = "low";
@@ -446,7 +569,7 @@ async function openAIChat(
   try {
     const res = await streamSSE(
       provider,
-      `${OPENAI_BASE[provider]}/chat/completions`,
+      `${openAIBase(provider, key)}/chat/completions`,
       { method: "POST", headers: openAIHeaders(provider, key), body: JSON.stringify(body) },
       req.signal,
       (data) => {

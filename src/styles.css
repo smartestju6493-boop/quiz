@@ -232,11 +232,13 @@ textarea, .filters input, .filters select, .memo input { width: 100%; border: 1p
   .provider-grid, .model-row { grid-template-columns: 1fr; }
 }
 
-/* 사용량 — 범주형 1~3번 슬롯(검증된 팔레트), 상태색은 아이콘+문구와 함께만 사용 */
+/* 사용량 — 범주형 1~5번 슬롯(검증된 팔레트), 상태색은 아이콘+문구와 함께만 사용 */
 :root {
   --series-1: #257de0; /* Gemini */
   --series-2: #f47230; /* OpenRouter */
   --series-3: #00b894; /* Groq */
+  --series-4: #f2a600; /* Mistral */
+  --series-5: #ee7fac; /* Cloudflare */
   --st-warn: #fbb315;
   --st-crit: #dc3c3d;
   --meter-fill: #257de0;
@@ -330,3 +332,5 @@ textarea, .filters input, .filters select, .memo input { width: 100%; border: 1p
 .small-seg { margin-top: 8px; }
 .small-seg button { font-size: 12.5px; padding: 6px 4px; }
 .small-seg small { font-weight: 400; opacity: 0.8; margin-left: 2px; }
+
+.account-input { display: block; width: 100%; box-sizing: border-box; margin-bottom: 6px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: #fff; }

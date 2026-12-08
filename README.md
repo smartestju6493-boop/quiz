@@ -12,7 +12,7 @@ GitHub Pages (사이트 파일만)          ← 배포자는 GitHub에 올리기
    │                                   └ ‘공무원 시험 문제 생성기’ 폴더
    │                                       ├ questions.json  (내 문제함)
    │                                       └ settings.json   (AI 연결·모델 선택)
-   └─ 문제 생성·검증 ────────────────▶ Gemini / OpenRouter / Groq (사용자 본인 키)
+   └─ 문제 생성·검증 ────────────────▶ Gemini / OpenRouter / Groq / Mistral / Cloudflare (사용자 본인 키)
 ```
 
 - **배포자**: GitHub에 코드를 올리고, Google Cloud에서 로그인용 *클라이언트 ID* 하나만 만듭니다. 비용은 없습니다.
@@ -26,6 +26,11 @@ GitHub Pages (사이트 파일만)          ← 배포자는 GitHub에 올리기
 | **Google Gemini** (추천) | 「Google AI Studio 열기」 → 키 만들기 → 「붙여넣기」 | 무료 키, 한국어 품질 좋음, **Google 검색으로 법령 확인** |
 | **OpenRouter** | 「OpenRouter로 연결하기」 버튼 한 번 | 여러 회사 모델. 무료 모델은 하루 요청 수 제한 |
 | **Groq** | 「Groq 콘솔 열기」 → 키 만들기 → 「붙여넣기」 | 매우 빠름, 무료 플랜 |
+| **Mistral AI** | 「Mistral 콘솔 열기」 → 무료 Experiment 플랜 → 키 만들기 | 무료(초당 1회). 무료 플랜 요청은 학습에 쓰일 수 있음 |
+| **Cloudflare Workers AI** | 계정 ID + 「Workers AI」 템플릿 토큰 | 하루 10,000 뉴런 무료. **배포자가 중계 Worker를 올려야 사용 가능**(아래 4) |
+
+- 모델은 제공자마다 가성비 좋은 추천 모델 2~4개만 보여 줍니다. 다른 모델은 「다른 모델 ID 직접 입력」으로 쓸 수 있습니다.
+- Gemini 키는 앞글자를 검사하지 않습니다. 새로 만든 키가 `AQ.`로 시작해도 정상입니다.
 
 - 「다른 기기에서도 자동 연결」을 켜 두면(기본값) 키가 본인 Drive의 settings.json에도 저장됩니다. 끄면 그 브라우저에만 남습니다.
 - 사용량 탭에서 오늘 남은 한도와 최근 14일 사용량을 볼 수 있습니다.
@@ -71,6 +76,14 @@ npm run demo        # http://localhost:5173 — 가짜 로그인·샘플 문항
 2. **Actions** 탭에서 *Deploy to GitHub Pages* → **Run workflow**를 누릅니다. 이후에는 `main`에 올릴 때마다 자동으로 배포됩니다.
 3. 몇 분 뒤 `https://<내아이디>.github.io/<저장소이름>/`에 접속해 로그인되는지 확인합니다.
 
+### 4. (선택) Cloudflare Workers AI 중계 — 약 5분
+Cloudflare API는 브라우저에서 직접 부르는 것(CORS)을 막아 두어서, 중간에서 전달만 하는 작은 Worker가 하나 필요합니다.
+사용자의 토큰은 요청마다 지나갈 뿐 저장되지 않고, AI 사용료·한도는 각 사용자 본인 Cloudflare 계정에서 차감됩니다.
+1. Cloudflare 대시보드 › **Workers & Pages** › **Create** › *Hello World* Worker 만들기 → **Edit code**에서 내용을 지우고 `relay/cloudflare-ai-relay.js`를 붙여넣은 뒤 **Deploy**.
+2. Worker **Settings › Variables and Secrets**에 `ALLOWED_ORIGINS` = `https://<내아이디>.github.io` 추가(끝에 `/` 없이).
+3. Worker 주소(예: `https://quiz-ai-relay.<이름>.workers.dev`)를 복사해 GitHub 저장소 **Variables**에 `CF_RELAY_URL`로 추가.
+4. **Actions**에서 다시 배포하면 「AI 연결」에 Cloudflare 입력란이 열립니다. 설정하지 않으면 Cloudflare 카드에 ‘중계 서버 미설정’ 안내만 보입니다.
+
 ### 로컬에서 실행 (선택)
 ```bash
 cp .env.example .env        # VITE_GOOGLE_CLIENT_ID= 에 클라이언트 ID 입력
@@ -85,6 +98,7 @@ npm test                    # AI 호출·Drive 동기화 테스트
 | `redirect_uri_mismatch` | 2-4의 리디렉션 URI가 실제 주소와 다름(끝 `/`, 저장소 이름 대소문자 확인) |
 | `access_blocked` / 테스트 사용자 아님 | 2-5에서 앱을 게시하지 않음 |
 | ‘Drive 다시 연결’이 계속 뜸 | 2-2의 Google Drive API를 사용 설정하지 않았거나, 로그인 때 Drive 체크를 해제함 |
+| Gemini `ACCESS_TOKEN_TYPE_UNSUPPORTED` | 새 `AQ.` 키를 Google이 일부 계정에서 아직 받지 않음(앱 문제 아님). AI Studio에서 키를 다시 만들거나 다른 AI를 함께 연결 |
 
 ---
 
@@ -114,7 +128,7 @@ src/
     drive.ts         Google Drive 파일 읽기/쓰기
     library.ts       내 문제함(로컬 우선 + Drive 동기화·병합)
     settings.ts      AI 키·모델 설정(+ Drive 동기화)
-    providers.ts     Gemini·OpenRouter·Groq 호출, OpenRouter 1클릭 연결
+    providers.ts     Gemini·OpenRouter·Groq·Mistral·Cloudflare 호출, 추천 모델, OpenRouter 1클릭 연결
     usage.ts         사용량 기록·한도 계산
     prompts.ts / ai.ts  출제·검증 프롬프트와 흐름
   components/        화면들
