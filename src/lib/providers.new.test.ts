@@ -126,4 +126,27 @@ describe("Mistral · Cloudflare · Gemini AQ 키", () => {
     mockFetch(() => ({ status: 401, json: { success: false, errors: [{ code: 10000, message: "Authentication error" }] } }));
     await expect(generateQuestions(opts)).rejects.toSatisfy((e: any) => friendlyError(e).includes("Workers AI"));
   });
+
+  it("Gemini 3: 온도를 보내지 않고 생각 수준 low + 생각 요약을 받으며, 생각 요약은 결과에 섞이지 않는다", async () => {
+    connectProvider("gemini", "AQ.TEST");
+    setModel("gen", { provider: "gemini", model: "gemini-3.8-flash" });
+    mockFetch(() => ({ json: { candidates: [{ content: { parts: [{ text: "문항 구성을 생각 중", thought: true }, { text: JSON.stringify(genOut(2)) }] } }] } }));
+    const qs = await generateQuestions(opts);
+    expect(qs).toHaveLength(2);
+    const cfg = calls[0].body.generationConfig;
+    expect(cfg.temperature).toBeUndefined();
+    expect(cfg.thinkingConfig).toEqual({ thinkingLevel: "low", includeThoughts: true });
+  });
+
+  it("Gemini: 생각 설정을 거부(400)하면 생각 설정 없이 다시 보낸다", async () => {
+    connectProvider("gemini", "AQ.TEST");
+    setModel("gen", { provider: "gemini", model: "gemini-3.8-flash" });
+    mockFetch((url, body) =>
+      body.generationConfig.thinkingConfig
+        ? { status: 400, json: { error: { code: 400, message: "Thinking level is not supported for this model.", status: "INVALID_ARGUMENT" } } }
+        : { json: { candidates: [{ content: { parts: [{ text: JSON.stringify(genOut(2)) }] } }] } },
+    );
+    expect(await generateQuestions(opts)).toHaveLength(2);
+    expect(calls[1].body.generationConfig.temperature).toBe(0.9);
+  });
 });

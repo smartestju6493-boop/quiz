@@ -469,8 +469,22 @@ export async function chat(ref: ModelRef, key: string, req: ChatRequest): Promis
   }
 }
 
-async function geminiChat(model: string, key: string, req: ChatRequest, structured = true): Promise<ChatResult> {
-  const generationConfig: Record<string, unknown> = { temperature: req.temperature };
+/** Gemini 3 이상(생각하는 모델): 온도는 기본값(1.0) 유지, 생각 수준을 낮추고 생각 요약을 스트리밍 받는다 */
+export const isThinkingGemini = (model: string) => /^gemini-(3|4|[5-9])/.test(model);
+
+async function geminiChat(
+  model: string,
+  key: string,
+  req: ChatRequest,
+  structured = true,
+  thinking = isThinkingGemini(model),
+): Promise<ChatResult> {
+  const generationConfig: Record<string, unknown> = {};
+  if (thinking) {
+    // Google 권장: Gemini 3 계열은 온도를 바꾸지 말 것(0 등으로 낮추면 같은 생각을 반복하다 끝나지 않을 수 있음).
+    // 생각 요약을 받으면 생각하는 동안에도 데이터가 와서 ‘무응답 시간 초과’에 걸리지 않는다.
+    generationConfig.thinkingConfig = { thinkingLevel: "low", includeThoughts: true };
+  } else generationConfig.temperature = req.temperature;
   const useSchema = structured && req.schema && !req.search;
   if (useSchema) {
     generationConfig.responseMimeType = "application/json";
@@ -500,7 +514,7 @@ async function geminiChat(model: string, key: string, req: ChatRequest, structur
         if (j.error) throw new ProviderError("gemini", j.error.code || 500, j.error.message || "오류", j.error.status || "");
         const cand = j.candidates?.[0];
         for (const part of cand?.content?.parts || []) {
-          if (part.thought) req.onProgress?.({ phase: "thinking", chars: text.length });
+          if (part.thought) req.onProgress?.({ phase: "thinking", chars: text.length }); // 생각 요약은 결과에 넣지 않는다
           else if (part.text) {
             text += part.text;
             req.onProgress?.({ phase: "writing", chars: text.length });
@@ -514,8 +528,11 @@ async function geminiChat(model: string, key: string, req: ChatRequest, structur
     );
   } catch (e) {
     // 일부 모델이 구조화 출력을 지원하지 않으면 한 번 더 일반 텍스트로 요청
-    if (useSchema && e instanceof ProviderError && e.status === 400 && /schema|mime|json/i.test(e.message))
-      return geminiChat(model, key, req, false);
+    if (e instanceof ProviderError && e.status === 400) {
+      // 생각 설정을 지원하지 않는 모델이면 생각 설정 없이 다시
+      if (thinking && /thinking|thought/i.test(e.message)) return geminiChat(model, key, req, structured, false);
+      if (useSchema && /schema|mime|json/i.test(e.message)) return geminiChat(model, key, req, false, thinking);
+    }
     throw e;
   }
   if (!text) throw new ProviderError("gemini", 200, `빈 응답 (${finish || block || "원인 불명"})`);
