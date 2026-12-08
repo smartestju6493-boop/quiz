@@ -12,6 +12,10 @@ export interface AISettings {
   review?: ModelRef;
   /** 키를 내 Google Drive 에도 저장해 다른 기기에서 자동 연결 (기본 켬) */
   syncKeys?: boolean;
+  /** 한도 초과 시 연결된 다른 모델·AI 로 자동 전환 (기본 켬) */
+  autoFallback?: boolean;
+  /** 검증 방식: full = 블라인드 풀이 + 검수(요청 2회), quick = 한 번에(요청 1회) */
+  verifyMode?: "full" | "quick";
   updatedAt?: number;
 }
 
@@ -53,6 +57,14 @@ function save(next: AISettings, fromRemote = false) {
   localStorage.setItem(storageKey(), JSON.stringify(state));
   emit();
   if (!fromRemote) onChange?.();
+}
+
+export function setAutoFallback(on: boolean) {
+  save({ ...state, autoFallback: on });
+}
+
+export function setVerifyMode(mode: "full" | "quick") {
+  save({ ...state, verifyMode: mode });
 }
 
 export function setSyncKeys(on: boolean) {

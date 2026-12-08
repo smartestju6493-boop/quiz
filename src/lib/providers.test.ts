@@ -5,7 +5,7 @@ const store: Record<string, string> = {};
 (globalThis as any).location = { origin: "https://app.example", pathname: "/" };
 
 import { generateQuestions, verifyQuestions, friendlyError } from "./ai";
-import { loadSettingsFor, connectProvider, setModel } from "./settings";
+import { loadSettingsFor, connectProvider, setModel, setAutoFallback, setVerifyMode } from "./settings";
 import { publicAdministration as subj } from "../subjects/public-administration";
 
 const topics = subj.parts[1].chapters[4].topics.map((t) => ({ partId: "p2", partTitle: "정책론", chapterId: "p2c5", chapterTitle: "정책결정모형", topic: t }));
@@ -144,5 +144,77 @@ describe("스트리밍·중지", () => {
     await expect(p).rejects.toSatisfy((e: any) => friendlyError(e) === "중지했습니다.");
     expect(seen).toContain("waiting:0");
     expect(seen.some((x) => x.startsWith("writing:"))).toBe(true);
+  });
+});
+
+describe("한도 초과 대응", () => {
+  beforeEach(() => {
+    calls.length = 0;
+  });
+  const quota = (retryDelay: string | null, daily: boolean) => ({
+    status: 429,
+    json: {
+      error: {
+        code: 429,
+        message: "You exceeded your current quota",
+        status: "RESOURCE_EXHAUSTED",
+        details: [
+          { "@type": "type.googleapis.com/google.rpc.QuotaFailure", violations: [{ quotaId: daily ? "GenerateRequestsPerDayPerProjectPerModel-FreeTier" : "GenerateRequestsPerMinutePerProjectPerModel-FreeTier" }] },
+          ...(retryDelay ? [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay }] : []),
+        ],
+      },
+    },
+  });
+  const run = (onNotice?: (m: string) => void) =>
+    generateQuestions({ subject: subj, topics, count: 1, difficulty: "9급 기본", formats: ["옳은 것"], avoidStems: [], extraRequest: "", onNotice });
+
+  it("(가) 분당 한도면 retryDelay 만큼 기다렸다가 같은 모델로 다시 시도", async () => {
+    loadSettingsFor("u-q1");
+    connectProvider("gemini", "AIzaTEST");
+    let n = 0;
+    mockFetch(() => (n++ === 0 ? quota("0.05s", false) : { json: { candidates: [{ content: { parts: [{ text: JSON.stringify(genOut(1)) }] } }] } }));
+    const notes: string[] = [];
+    const qs = await run((m) => notes.push(m));
+    expect(qs).toHaveLength(1);
+    expect(calls.filter((c) => c.url.includes("gemini-3.8-flash"))).toHaveLength(2);
+    expect(notes.some((m) => m.includes("분당 한도"))).toBe(true);
+  });
+
+  it("(나) 하루 한도면 기다리지 않고 같은 AI 의 다른 모델 → 다른 AI 로 전환", async () => {
+    loadSettingsFor("u-q2");
+    connectProvider("gemini", "AIzaTEST");
+    connectProvider("groq", "gsk_TEST");
+    mockFetch((url) =>
+      url.includes("generativelanguage") ? quota(null, true) : { json: { choices: [{ message: { content: JSON.stringify(genOut(1)) } }] } },
+    );
+    const notes: string[] = [];
+    const qs = await run((m) => notes.push(m));
+    expect(qs[0].model).toContain("Groq");
+    const order = calls.map((c) => (c.url.includes("generativelanguage") ? c.url.split("/models/")[1].split(":")[0] : "groq"));
+    expect(order).toEqual(["gemini-3.8-flash", "gemini-3.6-flash", "groq"]);
+    expect(notes.some((m) => m.includes("전환"))).toBe(true);
+  });
+
+  it("(나) 자동 전환을 끄면 바로 오류", async () => {
+    loadSettingsFor("u-q3");
+    connectProvider("gemini", "AIzaTEST");
+    connectProvider("groq", "gsk_TEST");
+    setAutoFallback(false);
+    mockFetch((url) => (url.includes("generativelanguage") ? quota(null, true) : { json: {} }));
+    await expect(run()).rejects.toSatisfy((e: any) => friendlyError(e).includes("한도"));
+    expect(calls.every((c) => c.url.includes("generativelanguage"))).toBe(true);
+  });
+
+  it("(다) 간단 검증은 요청 1회로 블라인드 답까지 받는다", async () => {
+    loadSettingsFor("u-q4");
+    connectProvider("gemini", "AIzaTEST");
+    setVerifyMode("quick");
+    mockFetch(() => ({ json: { candidates: [{ content: { parts: [{ text: JSON.stringify({ reviews: [{ index: 0, blindAnswer: 3, blindFlag: "ok", blindReason: "r", status: "pass", checks: { singleAnswer: true, factual: true, explanationConsistent: true, inScope: true, clearWording: true }, issues: [] }] }) }] } }] } }));
+    const q = { ...(genOut(1).questions[0] as any), id: "x", answer: 2, subjectId: "s", subjectName: "행정학", topic: topics[0], difficulty: "9급 기본", format: "옳은 것", model: "m", createdAt: 1 };
+    const [v] = await verifyQuestions(subj, [q], false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].body.systemInstruction.parts[0].text).toContain("간단 검증 절차");
+    expect(v.verification!.blind!.answer).toBe(3);
+    expect(v.verification!.status).toBe("revise"); // 스스로 푼 답(3)이 출제자 정답(2)과 달라서
   });
 });

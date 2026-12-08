@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { friendlyError } from "../lib/ai";
 import { DEMO_MODE } from "../lib/config";
 import { listModels, pickDefaults, PROVIDERS, startOpenRouterLogin, type ModelOption, type ProviderId } from "../lib/providers";
-import { connectProvider, disconnectProvider, isReady, setModel, setSyncKeys, useAISettings } from "../lib/settings";
+import { connectProvider, disconnectProvider, isReady, setAutoFallback, setModel, setSyncKeys, useAISettings } from "../lib/settings";
 
 const ORDER: ProviderId[] = ["gemini", "openrouter", "groq"];
 
@@ -90,6 +90,14 @@ export function ConnectPage({ onDone, firstRun, notice }: Props) {
               onChange={(ref) => setModel("review", ref)}
             />
           </div>
+          <label className="check">
+            <input type="checkbox" checked={s.autoFallback !== false} onChange={(e) => setAutoFallback(e.target.checked)} />
+            한도 초과 시 다른 모델·AI로 자동 전환
+          </label>
+          <p className="hint">
+            분당 한도는 잠시 기다렸다 다시 시도하고, 하루 한도에 걸리면 같은 AI의 다른 모델 → 연결된 다른 AI 순서로 이어서 처리합니다.
+            {connected.length < 2 && " AI를 두 곳 이상 연결해 두면 더 오래 쓸 수 있습니다(예: 출제 Gemini, 검증 Groq)."}
+          </p>
           {s.review && !PROVIDERS[s.review.provider].supportsSearch && (
             <p className="hint">Google 검색으로 법령을 확인하는 기능은 검증 모델이 Gemini 일 때만 동작합니다.</p>
           )}

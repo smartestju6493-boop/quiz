@@ -1,6 +1,6 @@
 import type { Subject } from "../subjects";
 import { DEMO_MODE } from "./config";
-import { chat, PROVIDERS, ProviderError, type ModelRef, type StreamProgress } from "./providers";
+import { chat, PROVIDERS, ProviderError, type ChatRequest, type ChatResult, type ModelRef, type ProviderId, type StreamProgress } from "./providers";
 import { getSettings } from "./settings";
 import {
   blindSchema,
@@ -10,6 +10,7 @@ import {
   generationSystemPrompt,
   generationUserPrompt,
   renderQuestion,
+  quickReviewSchema,
   reviewSchema,
   reviewSystemPrompt,
   type PlanItem,
@@ -144,7 +145,108 @@ function requireModel(kind: "gen" | "review"): { ref: ModelRef; key: string; lab
   const ref = s[kind];
   const key = ref ? s.keys[ref.provider] : undefined;
   if (!ref || !key) throw new Error("AI가 연결되지 않았습니다. 상단 ‘AI 연결’에서 Gemini·OpenRouter·Groq 중 하나를 연결하세요.");
-  return { ref, key, label: `${PROVIDERS[ref.provider].name} · ${ref.model}` };
+  return { ref, key, label: labelOf(ref) };
+}
+
+const labelOf = (r: ModelRef) => `${PROVIDERS[r.provider].name} · ${r.model}`;
+
+/**
+ * 한도 초과 시 이어서 시도할 모델 순서:
+ * 1) 지정한 모델 → 2) 같은 AI 의 다른 역할 모델(모델별 한도가 따로라서) → 3) 연결된 다른 AI 의 모델
+ */
+export function fallbackCandidates(kind: "gen" | "review"): { ref: ModelRef; key: string; label: string }[] {
+  const s = getSettings();
+  const primary = requireModel(kind);
+  if (s.autoFallback === false) return [primary];
+  const other = kind === "gen" ? s.review : s.gen;
+  const refs: ModelRef[] = [primary.ref];
+  if (other && other.provider === primary.ref.provider) refs.push(other);
+  for (const p of Object.keys(s.keys) as ProviderId[]) {
+    if (p === primary.ref.provider || !s.keys[p]) continue;
+    if (other && other.provider === p) refs.push(other);
+    refs.push({ provider: p, model: kind === "gen" ? PROVIDERS[p].defaultGen : PROVIDERS[p].defaultReview });
+  }
+  const seen = new Set<string>();
+  return refs
+    .filter((r) => {
+      const k = `${r.provider}|${r.model}`;
+      if (seen.has(k) || !s.keys[r.provider]) return false;
+      seen.add(k);
+      return true;
+    })
+    .map((ref) => ({ ref, key: s.keys[ref.provider]!, label: labelOf(ref) }));
+}
+
+export interface CallHooks {
+  /** 화면에 보여 줄 안내(대기·전환) */
+  onNotice?: (msg: string) => void;
+  signal?: AbortSignal;
+}
+
+/** 이 시간 안에 풀리는 한도라면 기다렸다가 다시 시도 */
+export const MAX_WAIT_MS = 65_000;
+const DEFAULT_WAIT_MS = 20_000;
+
+function sleep(ms: number, signal?: AbortSignal, onTick?: (left: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const end = Date.now() + ms;
+    const tick = () => onTick?.(Math.max(0, Math.ceil((end - Date.now()) / 1000)));
+    tick();
+    const iv = setInterval(tick, 1000);
+    const t = setTimeout(done, ms);
+    function done() {
+      clearInterval(iv);
+      clearTimeout(t);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }
+    function onAbort() {
+      clearInterval(iv);
+      clearTimeout(t);
+      reject(new ProviderError("gemini", 499, "사용자가 중지했습니다.", "ABORTED"));
+    }
+    if (signal?.aborted) return onAbort();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** 한도·크레딧·일시 과부하처럼 ‘다른 모델로 바꾸면 될’ 오류인가 */
+function isSwitchable(e: ProviderError): boolean {
+  return e.status === 429 || e.status === 402 || e.status === 503 || e.reason === "RESOURCE_EXHAUSTED";
+}
+
+/** (가) 분당 한도면 기다렸다 재시도, (나) 그래도 안 되거나 하루 한도면 다음 모델로 전환 */
+export async function callAI(
+  kind: "gen" | "review",
+  req: ChatRequest,
+  hooks: CallHooks = {},
+): Promise<{ res: ChatResult; label: string; switchedFrom?: string }> {
+  const cands = fallbackCandidates(kind);
+  let lastErr: unknown;
+  for (let i = 0; i < cands.length; i++) {
+    const c = cands[i];
+    if (i > 0) hooks.onNotice?.(`${cands[i - 1].label} 한도 초과 → ${c.label}(으)로 전환해 계속합니다.`);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await chat(c.ref, c.key, { ...req, signal: hooks.signal ?? req.signal });
+        if (i > 0 || attempt > 0) hooks.onNotice?.("");
+        return { res, label: c.label, switchedFrom: i > 0 ? cands[0].label : undefined };
+      } catch (e) {
+        if (!(e instanceof ProviderError) || e.reason === "ABORTED") throw e;
+        lastErr = e;
+        const wait = e.retryAfterMs ?? DEFAULT_WAIT_MS;
+        if (e.status === 429 && !e.daily && attempt === 0 && wait <= MAX_WAIT_MS) {
+          await sleep(wait, hooks.signal, (left) =>
+            hooks.onNotice?.(`${c.label} 분당 한도에 걸렸습니다. ${left}초 후 다시 시도합니다.`),
+          );
+          continue;
+        }
+        if (isSwitchable(e) && i < cands.length - 1) break; // 다음 후보로
+        throw e;
+      }
+    }
+  }
+  throw lastErr;
 }
 
 /** 문항 생성 */
@@ -159,27 +261,31 @@ export async function generateQuestions(opts: {
   onProgress?: (done: number, total: number) => void;
   /** 실시간 진행(생각 중/작성 중, 글자 수) */
   onLive?: (p: StreamProgress) => void;
+  onNotice?: (msg: string) => void;
   signal?: AbortSignal;
 }): Promise<Question[]> {
   const plan = buildPlan(opts.topics, opts.count, opts.formats);
   if (DEMO_MODE) return demoGenerate(opts.subject, plan, opts.difficulty);
 
-  const gen = requireModel("gen");
+  requireModel("gen");
 
   const out: Question[] = [];
   const avoid = [...opts.avoidStems];
   for (let s = 0; s < plan.length; s += BATCH) {
     const chunk = plan.slice(s, s + BATCH);
     opts.onProgress?.(s, plan.length);
-    const res = await chat(gen.ref, gen.key, {
-      system: generationSystemPrompt(opts.subject),
-      user: generationUserPrompt(chunk, opts.difficulty, avoid, opts.extraRequest),
-      schema: generationSchema,
-      temperature: 0.9,
-      purpose: "gen",
-      onProgress: opts.onLive,
-      signal: opts.signal,
-    });
+    const { res, label } = await callAI(
+      "gen",
+      {
+        system: generationSystemPrompt(opts.subject),
+        user: generationUserPrompt(chunk, opts.difficulty, avoid, opts.extraRequest),
+        schema: generationSchema,
+        temperature: 0.9,
+        purpose: "gen",
+        onProgress: opts.onLive,
+      },
+      { onNotice: opts.onNotice, signal: opts.signal },
+    );
     const parsed = parseJsonLoose<{ questions: (Partial<QuestionCore> & { index: number })[] }>(res.text);
     if (!Array.isArray(parsed.questions)) throw new Error("모델 응답 형식이 올바르지 않습니다. 다시 시도하거나 다른 모델을 고르세요.");
     for (const p of chunk) {
@@ -194,7 +300,7 @@ export async function generateQuestions(opts: {
         topic: p.topic,
         difficulty: opts.difficulty,
         format: p.format,
-        model: gen.label,
+        model: label,
         createdAt: Date.now(),
       });
       avoid.push(core.stem.slice(0, 80));
@@ -229,11 +335,13 @@ export async function verifyQuestions(
   qs: Question[],
   useSearch: boolean,
   onProgress?: (done: number, total: number) => void,
-  live?: { onLive?: (p: StreamProgress) => void; signal?: AbortSignal },
+  live?: { onLive?: (p: StreamProgress) => void; onNotice?: (msg: string) => void; signal?: AbortSignal },
 ): Promise<Question[]> {
   if (DEMO_MODE) return demoVerify(qs);
   const rv = requireModel("review");
+  const quick = getSettings().verifyMode === "quick";
   const search = useSearch && PROVIDERS[rv.ref.provider].supportsSearch;
+  const hooks: CallHooks = { onNotice: live?.onNotice, signal: live?.signal };
   const result: Question[] = [];
   for (let s = 0; s < qs.length; s += BATCH) {
     onProgress?.(s, qs.length);
@@ -249,56 +357,74 @@ export async function verifyQuestions(
         chars: prog.blind.chars + prog.review.chars,
       });
     };
-    const [blindRes, reviewRes] = await Promise.allSettled([
-      chat(rv.ref, rv.key, {
-        system: blindSystemPrompt(subject.name),
-        user: `다음 ${chunk.length}개 문항을 풀어라.\n\n${blindText}`,
-        schema: blindSchema,
-        temperature: 0,
-        purpose: "blind",
-        onProgress: (p) => ((prog.blind = p), report()),
-        signal: live?.signal,
-      }),
-      chat(rv.ref, rv.key, {
-        system: reviewSystemPrompt(subject, search),
-        user: `다음 ${chunk.length}개 문항을 검수하라.\n\n${reviewText}`,
-        schema: search ? undefined : reviewSchema,
+
+    // 검수 요청(정밀: 정답·해설을 보여 주고 검수 / 간단: 먼저 스스로 푼 뒤 검수까지 한 번에)
+    const reviewCall = callAI(
+      "review",
+      {
+        system: reviewSystemPrompt(subject, search, quick),
+        user: quick
+          ? `다음 ${chunk.length}개 문항을 검수하라.\n\n[1부 문제]\n\n${blindText}\n\n[2부 출제자 정답·해설]\n\n${reviewText}`
+          : `다음 ${chunk.length}개 문항을 검수하라.\n\n${reviewText}`,
+        schema: search ? undefined : quick ? quickReviewSchema() : reviewSchema,
         search,
         temperature: 0,
         purpose: "review",
         onProgress: (p) => ((prog.review = p), report()),
-        signal: live?.signal,
-      }),
-    ]);
+      },
+      hooks,
+    );
+    const blindCall = quick
+      ? Promise.resolve(null)
+      : callAI(
+          "review",
+          {
+            system: blindSystemPrompt(subject.name),
+            user: `다음 ${chunk.length}개 문항을 풀어라.\n\n${blindText}`,
+            schema: blindSchema,
+            temperature: 0,
+            purpose: "blind",
+            onProgress: (p) => ((prog.blind = p), report()),
+          },
+          hooks,
+        );
+    const [blindRes, reviewRes] = await Promise.allSettled([blindCall, reviewCall]);
 
     for (const r of [blindRes, reviewRes])
       if (r.status === "rejected" && r.reason instanceof ProviderError && r.reason.reason === "ABORTED") throw r.reason;
+
     let blind: BlindResult[] = [];
-    if (blindRes.status === "fulfilled") {
+    if (blindRes.status === "fulfilled" && blindRes.value) {
       try {
-        blind = parseJsonLoose<{ results: BlindResult[] }>(blindRes.value.text).results;
+        blind = parseJsonLoose<{ results: BlindResult[] }>(blindRes.value.res.text).results;
       } catch {
         /* 블라인드 풀이 실패는 검수 결과만으로 판정 */
       }
     }
-    let reviews: ReviewResult[] = [];
+    let reviews: (ReviewResult & { blindAnswer?: number; blindFlag?: BlindResult["flag"]; blindReason?: string })[] = [];
     let sources: { title: string; uri: string }[] = [];
     let reviewError = "";
+    let label = rv.label;
     if (reviewRes.status === "fulfilled") {
-      sources = reviewRes.value.sources;
+      sources = reviewRes.value.res.sources;
+      label = reviewRes.value.label + (quick ? " (간단 검증)" : "");
       try {
-        reviews = parseJsonLoose<{ reviews: ReviewResult[] }>(reviewRes.value.text).reviews;
+        reviews = parseJsonLoose<{ reviews: typeof reviews }>(reviewRes.value.res.text).reviews;
       } catch (e) {
         reviewError = friendlyError(e);
       }
     } else {
       reviewError = friendlyError(reviewRes.reason);
     }
+    if (quick)
+      blind = reviews
+        .filter((r) => typeof r.blindAnswer === "number")
+        .map((r) => ({ index: r.index, answer: r.blindAnswer!, flag: r.blindFlag || "ok", reason: r.blindReason || "" }));
 
     chunk.forEach((q, i) => {
       const r = reviews.find((x) => x.index === i);
       const b = blind.find((x) => x.index === i);
-      result.push({ ...q, verification: mergeVerification(q, r, b, sources, reviewError, rv.label) });
+      result.push({ ...q, verification: mergeVerification(q, r, b, sources, reviewError, label) });
     });
   }
   onProgress?.(qs.length, qs.length);

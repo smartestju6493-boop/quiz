@@ -96,6 +96,16 @@ export class ProviderError extends Error {
   ) {
     super(message);
   }
+  /** 한도 초과 시 서버가 알려 준 대기 시간 */
+  retryAfterMs?: number;
+  /** 하루 한도 초과(기다려도 오늘은 안 풀림) */
+  daily?: boolean;
+}
+
+/** "37s", "1.5s" 같은 Google Duration 문자열 → ms */
+function durationMs(v: unknown): number | undefined {
+  const m = /^([\d.]+)s$/.exec(String(v ?? ""));
+  return m ? Math.ceil(Number(m[1]) * 1000) : undefined;
 }
 
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta";
@@ -118,18 +128,33 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
   let msg = `${res.status}`;
   let reason = "";
   let meta: Record<string, string> = {};
+  let retryAfterMs: number | undefined;
+  let daily = false;
   try {
     const j = await res.json();
     msg = j?.error?.message || j?.error?.metadata?.raw || JSON.stringify(j).slice(0, 300);
-    const info = (j?.error?.details || []).find((d: { reason?: string }) => d?.reason);
-    if (info) {
-      reason = String(info.reason);
-      meta = info.metadata || {};
-    } else if (typeof j?.error?.status === "string") reason = j.error.status;
+    const details: Record<string, unknown>[] = j?.error?.details || [];
+    for (const d of details) {
+      if (!reason && typeof d.reason === "string") {
+        reason = d.reason;
+        meta = (d.metadata as Record<string, string>) || {};
+      }
+      if (d.retryDelay) retryAfterMs = durationMs(d.retryDelay);
+      for (const v of (d.violations as { quotaId?: string }[]) || []) if (/PerDay/i.test(v.quotaId || "")) daily = true;
+    }
+    if (!reason && typeof j?.error?.status === "string") reason = j.error.status;
   } catch {
     /* 본문 없음 */
   }
-  return new ProviderError(provider, res.status, msg, reason, meta);
+  const ra = Number(res.headers?.get?.("retry-after"));
+  if (!retryAfterMs && ra > 0) retryAfterMs = ra * 1000;
+  const reset = Number(res.headers?.get?.("x-ratelimit-reset"));
+  if (!retryAfterMs && reset > Date.now()) retryAfterMs = reset - Date.now();
+  if (/per ?day|daily|requests per day/i.test(msg)) daily = true;
+  const err = new ProviderError(provider, res.status, msg, reason, meta);
+  err.retryAfterMs = retryAfterMs;
+  err.daily = daily;
+  return err;
 }
 
 /** 연결 확인 겸 모델 목록 조회 */

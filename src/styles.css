@@ -325,3 +325,8 @@ textarea, .filters input, .filters select, .memo input { width: 100%; border: 1p
 .live-text span { font-variant-numeric: tabular-nums; }
 .live-text small { color: var(--ink-2); }
 .status .push { margin-left: auto; }
+
+.notice { color: #9a6700; font-size: 13.5px; }
+.small-seg { margin-top: 8px; }
+.small-seg button { font-size: 12.5px; padding: 6px 4px; }
+.small-seg small { font-weight: 400; opacity: 0.8; margin-left: 2px; }

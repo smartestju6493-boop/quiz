@@ -149,7 +149,7 @@ export const blindSchema = {
   required: ["results"],
 };
 
-export function reviewSystemPrompt(subject: Subject, useSearch: boolean): string {
+export function reviewSystemPrompt(subject: Subject, useSearch: boolean, quick = false): string {
   return `당신은 공무원 시험 '${subject.name}' 과목의 독립 검토위원입니다. 다른 출제위원이 만든 문항을 엄격하게 검수합니다.
 
 [검수 항목]
@@ -164,14 +164,22 @@ export function reviewSystemPrompt(subject: Subject, useSearch: boolean): string
 - revise: 고치면 쓸 수 있음. 반드시 revised 에 수정된 문항 전체(stem, boxItems, options, answer, explanation, optionNotes, keyConcepts, basis)를 넣는다.
 - reject: 근본적으로 잘못되어 폐기해야 함.
 확신할 수 없는 사실관계는 pass 로 넘기지 말고 issues 에 '확인 필요' 사유를 적고 revise 로 판정한다.
-issues 는 구체적으로(어느 선지의 어느 부분이 왜 문제인지) 한국어로 쓴다.
+issues 는 구체적으로(어느 선지의 어느 부분이 왜 문제인지) 한국어로 쓴다.${
+  quick
+    ? `
+
+[간단 검증 절차] 입력은 [1부 문제]와 [2부 출제자 정답·해설]로 나뉜다.
+먼저 [1부]만 보고 각 문항을 스스로 풀어 blindAnswer(1~4, 판단 불가면 0), blindFlag(ok|multiple|none), blindReason(한두 문장)을 정한 뒤,
+[2부]와 대조해 위 검수 항목을 판정하라. blindAnswer 가 출제자 정답과 다르면 그 이유를 issues 에 쓴다.`
+    : ""
+}
 ${
   useSearch
     ? `\n법령·제도·수치 관련 내용은 Google 검색으로 현행 여부를 확인하라(국가법령정보센터 law.go.kr 등 공식 출처 우선).
 주요 관련 법령: ${subject.keyLaws.join(", ")}
 
 [출력 형식] 아래 JSON 하나만 \`\`\`json 코드블록으로 출력하라. 다른 설명은 쓰지 마라.
-{"reviews":[{"index":0,"status":"pass|revise|reject","checks":{"singleAnswer":true,"factual":true,"explanationConsistent":true,"inScope":true,"clearWording":true},"issues":["..."],"revised":null}]}`
+{"reviews":[{"index":0,${quick ? '"blindAnswer":1,"blindFlag":"ok","blindReason":"...",' : ""}"status":"pass|revise|reject","checks":{"singleAnswer":true,"factual":true,"explanationConsistent":true,"inScope":true,"clearWording":true},"issues":["..."],"revised":null}]}`
     : ""
 }`;
 }
@@ -190,6 +198,17 @@ const coreSchema = {
   },
   required: ["stem", "boxItems", "options", "answer", "explanation", "optionNotes", "keyConcepts", "basis"],
 };
+
+/** 간단 검증용: 검수 항목 + 스스로 푼 답 */
+export function quickReviewSchema() {
+  const base = JSON.parse(JSON.stringify(reviewSchema));
+  const item = base.properties.reviews.items;
+  item.properties.blindAnswer = { type: "integer", minimum: 0, maximum: 4 };
+  item.properties.blindFlag = { type: "string", enum: ["ok", "multiple", "none"] };
+  item.properties.blindReason = { type: "string" };
+  item.required = [...item.required, "blindAnswer", "blindFlag", "blindReason"];
+  return base;
+}
 
 export const reviewSchema = {
   type: "object",

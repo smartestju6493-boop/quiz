@@ -4,7 +4,7 @@ import { BATCH, friendlyError, generateQuestions, verifyQuestions } from "../lib
 import { summarizeToday, useUsage } from "../lib/usage";
 import { download, toMarkdown } from "../lib/export";
 import { PROVIDERS, type ProviderId, type StreamProgress } from "../lib/providers";
-import { isReady, useAISettings } from "../lib/settings";
+import { isReady, setVerifyMode, useAISettings } from "../lib/settings";
 import { ALL_FORMATS, DIFFICULTIES, type Difficulty, type Question, type QuestionFormat } from "../lib/types";
 import { QuestionCard } from "./QuestionCard";
 import { SyllabusTree, topicsFromKeys } from "./SyllabusTree";
@@ -34,6 +34,7 @@ export function GeneratePage(p: Props) {
   const [error, setError] = useState("");
   const [solveMode, setSolveMode] = useState(false);
   const [live, setLive] = useState<StreamProgress | null>(null);
+  const [notice, setNotice] = useState("");
   const [startedAt, setStartedAt] = useState(0);
   const [, setTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -83,6 +84,7 @@ export function GeneratePage(p: Props) {
         extraRequest: extra,
         onProgress: (d, t) => t > 8 && d < t && stageStart(`문항을 만드는 중 (${d}/${t})`),
         onLive: setLive,
+        onNotice: setNotice,
         signal: ctrl.signal,
       });
       setResults(made);
@@ -90,6 +92,7 @@ export function GeneratePage(p: Props) {
         stageStart("검증 중: 다른 모델이 정답을 가린 채 풀고, 해설·사실관계를 검수");
         const checked = await verifyQuestions(p.subject, made, useSearch && searchable, undefined, {
           onLive: setLive,
+          onNotice: setNotice,
           signal: ctrl.signal,
         });
         setResults(checked);
@@ -99,6 +102,7 @@ export function GeneratePage(p: Props) {
     } finally {
       setStatus("");
       setLive(null);
+      setNotice("");
       abortRef.current = null;
       setBusy(false);
     }
@@ -108,10 +112,11 @@ export function GeneratePage(p: Props) {
     setError("");
     setBusyIds((s) => new Set([...s, ...qs.map((q) => q.id)]));
     try {
-      replace(await verifyQuestions(p.subject, qs, useSearch && searchable));
+      replace(await verifyQuestions(p.subject, qs, useSearch && searchable, undefined, { onNotice: setNotice }));
     } catch (e) {
       setError(friendlyError(e));
     } finally {
+      setNotice("");
       setBusyIds((s) => {
         const n = new Set(s);
         qs.forEach((q) => n.delete(q.id));
@@ -141,7 +146,8 @@ export function GeneratePage(p: Props) {
     const batches = Math.ceil(count / BATCH);
     const need = new Map<ProviderId, number>();
     need.set(ai.gen!.provider, batches);
-    if (autoVerify) need.set(ai.review!.provider, (need.get(ai.review!.provider) || 0) + batches * 2);
+    const vPer = ai.verifyMode === "quick" ? 1 : 2;
+    if (autoVerify) need.set(ai.review!.provider, (need.get(ai.review!.provider) || 0) + batches * vPer);
     const rows = [...need.entries()].map(([prov, n]) => {
       const t = summarizeToday(usage, prov);
       return { prov, n, t, short: t.remaining !== undefined && n > t.remaining };
@@ -152,7 +158,7 @@ export function GeneratePage(p: Props) {
         <div>
           예상 요청 <b>{total}회</b>{" "}
           <span className="dim">
-            (출제 {batches}{autoVerify ? ` + 검증 ${batches * 2}` : ""})
+            (출제 {batches}{autoVerify ? ` + 검증 ${batches * vPer}` : ""})
           </span>
         </div>
         {rows.map((r) => (
@@ -272,6 +278,19 @@ export function GeneratePage(p: Props) {
             />
             Google 검색으로 법령·사실 확인{!searchable && <small className="dim"> (Gemini 검증 시)</small>}
           </label>
+          <div className="seg small-seg" role="radiogroup" aria-label="검증 방식">
+            <button className={ai.verifyMode !== "quick" ? "on" : ""} onClick={() => setVerifyMode("full")}>
+              정밀 검증 <small>요청 2회</small>
+            </button>
+            <button className={ai.verifyMode === "quick" ? "on" : ""} onClick={() => setVerifyMode("quick")}>
+              간단 검증 <small>요청 1회</small>
+            </button>
+          </div>
+          <p className="hint">
+            {ai.verifyMode === "quick"
+              ? "한 번의 요청으로 직접 풀어 보기와 검수를 함께 합니다. 한도를 아끼지만 정답을 완전히 가리고 풀지는 못합니다."
+              : "정답을 가린 채 따로 풀어 본 뒤 검수합니다. 더 정확하지만 요청이 2회 듭니다."}
+          </p>
         </div>
 
         <div className="field">
@@ -316,7 +335,8 @@ export function GeneratePage(p: Props) {
                     : "AI 응답을 기다리는 중…"}{" "}
                 · {Math.max(0, Math.round((Date.now() - startedAt) / 1000))}초
               </span>
-              {Date.now() - startedAt > 40_000 && live?.phase !== "writing" && (
+              {notice && <span className="notice">⏳ {notice}</span>}
+              {Date.now() - startedAt > 40_000 && live?.phase !== "writing" && !notice && (
                 <small>생각을 오래 하는 모델은 1~2분 걸릴 수 있어요. 너무 길면 중지하고 더 가벼운 모델을 골라 보세요.</small>
               )}
             </div>
@@ -327,6 +347,7 @@ export function GeneratePage(p: Props) {
             )}
           </div>
         )}
+        {notice && !status && <div className="status">⏳ {notice}</div>}
         {error && <div className="alert">{error}</div>}
 
         {results.length === 0 && !busy ? (
