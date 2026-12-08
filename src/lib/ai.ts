@@ -1,6 +1,6 @@
 import type { Subject } from "../subjects";
 import { DEMO_MODE } from "./config";
-import { chat, PROVIDERS, ProviderError, type ChatRequest, type ChatResult, type ModelRef, type ProviderId, type StreamProgress } from "./providers";
+import { chat, estimateTokens, PROVIDERS, ProviderError, tokenBudget, type ChatRequest, type ChatResult, type ModelRef, type ProviderId, type StreamProgress } from "./providers";
 import { getSettings } from "./settings";
 import {
   blindSchema,
@@ -19,6 +19,20 @@ import type { Difficulty, Question, QuestionCore, QuestionFormat, QuestionTopic,
 import { demoGenerate, demoVerify } from "./demo";
 
 export const BATCH = 8;
+
+/** 한 번에 보낼 문항 수. 분당 토큰 제한이 빡빡한 제공자(Groq 무료 등)는 작게 보낸다. */
+export function batchSize(provider?: ProviderId): number {
+  return provider && tokenBudget(provider) < Infinity ? 3 : BATCH;
+}
+
+/** 요청 종류별 예상 출력 토큰(문항당 + 기본) */
+const OUT_PER: Record<"gen" | "blind" | "review" | "quick", [number, number]> = {
+  gen: [1300, 800],
+  blind: [160, 500],
+  review: [650, 900],
+  quick: [800, 1000],
+};
+const wantOut = (k: keyof typeof OUT_PER, n: number) => OUT_PER[k][0] * n + OUT_PER[k][1];
 
 function uid(): string {
   return crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2);
@@ -215,29 +229,61 @@ function isSwitchable(e: ProviderError): boolean {
   return e.status === 429 || e.status === 402 || e.status === 503 || e.reason === "RESOURCE_EXHAUSTED";
 }
 
-/** (가) 분당 한도면 기다렸다 재시도, (나) 그래도 안 되거나 하루 한도면 다음 모델로 전환 */
+/** 출력 상한을 이만큼도 줄 수 없으면 요청이 너무 큰 것으로 본다 */
+const MIN_OUT = 700;
+const MAX_WAITS = 5;
+
+function tooLargeError(p: ProviderId, need: number, budget: number): ProviderError {
+  const e = new ProviderError(p, 413, `요청이 분당 토큰 한도보다 큽니다(필요 약 ${need} / 한도 약 ${budget}).`, "TOO_LARGE");
+  e.tooLarge = true;
+  return e;
+}
+
+/**
+ * AI 호출 + 한도 대응
+ * (가) 분당 한도(요청 수·토큰 수)면 서버가 알려 준 시간만큼 기다렸다 다시 시도(여러 번)
+ * (나) 하루 한도·크레딧 부족·과부하면 다음 모델/AI 로 전환
+ * 분당 토큰 제한이 있는 제공자는 ‘입력 + 출력 상한’이 한도를 넘지 않게 출력 상한을 맞추고,
+ * 그래도 너무 크면(canSplit) 호출한 쪽이 문항을 나눠 다시 보낸다.
+ */
 export async function callAI(
   kind: "gen" | "review",
   req: ChatRequest,
-  hooks: CallHooks = {},
+  hooks: CallHooks & { canSplit?: boolean } = {},
 ): Promise<{ res: ChatResult; label: string; switchedFrom?: string }> {
   const cands = fallbackCandidates(kind);
   let lastErr: unknown;
   for (let i = 0; i < cands.length; i++) {
     const c = cands[i];
     if (i > 0) hooks.onNotice?.(`${cands[i - 1].label} 한도 초과 → ${c.label}(으)로 전환해 계속합니다.`);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let waits = 0;
+    for (;;) {
       try {
-        const res = await chat(c.ref, c.key, { ...req, signal: hooks.signal ?? req.signal });
-        if (i > 0 || attempt > 0) hooks.onNotice?.("");
+        const budget = tokenBudget(c.ref.provider);
+        let maxOutputTokens: number | undefined;
+        if (budget < Infinity) {
+          const inTok = estimateTokens(req.system + req.user + (req.schema ? JSON.stringify(req.schema) : ""));
+          const room = budget - inTok;
+          if (room < MIN_OUT) throw tooLargeError(c.ref.provider, inTok + (req.maxOutputTokens ?? MIN_OUT), budget);
+          maxOutputTokens = Math.min(req.maxOutputTokens ?? room, room);
+        }
+        const res = await chat(c.ref, c.key, { ...req, maxOutputTokens, signal: hooks.signal ?? req.signal });
+        if (i > 0 || waits > 0) hooks.onNotice?.("");
         return { res, label: c.label, switchedFrom: i > 0 ? cands[0].label : undefined };
       } catch (e) {
         if (!(e instanceof ProviderError) || e.reason === "ABORTED") throw e;
         lastErr = e;
+        if (e.tooLarge) {
+          if (hooks.canSplit) throw e; // 나눠서 다시
+          if (i < cands.length - 1) break; // 한 문항도 안 들어가면 다른 모델로
+          throw e;
+        }
         const wait = e.retryAfterMs ?? DEFAULT_WAIT_MS;
-        if (e.status === 429 && !e.daily && attempt === 0 && wait <= MAX_WAIT_MS) {
-          await sleep(wait, hooks.signal, (left) =>
-            hooks.onNotice?.(`${c.label} 분당 한도에 걸렸습니다. ${left}초 후 다시 시도합니다.`),
+        if (e.status === 429 && !e.daily && waits < MAX_WAITS && wait <= MAX_WAIT_MS) {
+          waits++;
+          const what = e.reason === "TPM" || /tokens per minute/i.test(e.message) ? "분당 토큰 한도" : "분당 한도";
+          await sleep(wait + 500, hooks.signal, (left) =>
+            hooks.onNotice?.(`${c.label} ${what}에 걸렸습니다. ${left}초 후 다시 시도합니다.`),
           );
           continue;
         }
@@ -271,27 +317,60 @@ export async function generateQuestions(opts: {
 
   const out: Question[] = [];
   const avoid = [...opts.avoidStems];
-  for (let s = 0; s < plan.length; s += BATCH) {
-    const chunk = plan.slice(s, s + BATCH);
-    opts.onProgress?.(s, plan.length);
-    const { res, label } = await callAI(
-      "gen",
-      {
-        system: generationSystemPrompt(opts.subject),
-        user: generationUserPrompt(chunk, opts.difficulty, avoid, opts.extraRequest),
-        schema: generationSchema,
-        temperature: 0.9,
-        purpose: "gen",
-        onProgress: opts.onLive,
-      },
-      { onNotice: opts.onNotice, signal: opts.signal },
-    );
-    const parsed = parseJsonLoose<{ questions: (Partial<QuestionCore> & { index: number })[] }>(res.text);
-    if (!Array.isArray(parsed.questions)) throw new Error("모델 응답 형식이 올바르지 않습니다. 다시 시도하거나 다른 모델을 고르세요.");
-    for (const p of chunk) {
-      const raw = parsed.questions.find((q) => q.index === p.index) ?? parsed.questions[p.index - s];
+  const genProvider = getSettings().gen?.provider;
+  const tight = !!genProvider && tokenBudget(genProvider) < Infinity;
+  const size = batchSize(genProvider);
+  const queue: PlanItem[][] = [];
+  for (let s = 0; s < plan.length; s += size) queue.push(plan.slice(s, s + size));
+  let done = 0;
+  const split = (chunk: PlanItem[]) => {
+    const h = Math.ceil(chunk.length / 2);
+    queue.unshift(chunk.slice(0, h), chunk.slice(h));
+    opts.onNotice?.("요청이 커서 문항을 나눠 보냅니다…");
+  };
+  while (queue.length) {
+    const chunk = queue.shift()!;
+    opts.onProgress?.(done, plan.length);
+    let res: ChatResult;
+    let label: string;
+    try {
+      ({ res, label } = await callAI(
+        "gen",
+        {
+          system: generationSystemPrompt(opts.subject),
+          // 토큰이 빡빡하면 중복 회피 목록을 줄인다
+          user: generationUserPrompt(chunk, opts.difficulty, avoid.slice(tight ? -8 : -40), opts.extraRequest),
+          schema: generationSchema,
+          temperature: 0.9,
+          purpose: "gen",
+          onProgress: opts.onLive,
+          maxOutputTokens: wantOut("gen", chunk.length),
+        },
+        { onNotice: opts.onNotice, signal: opts.signal, canSplit: chunk.length > 1 },
+      ));
+    } catch (e) {
+      if (e instanceof ProviderError && e.tooLarge && chunk.length > 1) {
+        split(chunk);
+        continue;
+      }
+      throw e;
+    }
+    let parsed: { questions: (Partial<QuestionCore> & { index: number })[] };
+    try {
+      parsed = parseJsonLoose(res.text);
+      if (!Array.isArray(parsed.questions)) throw new Error("형식 오류");
+    } catch {
+      // 출력이 잘렸거나 형식이 틀림: 여러 문항이면 나눠서 다시
+      if (chunk.length > 1) {
+        split(chunk);
+        continue;
+      }
+      throw new Error("모델 응답 형식이 올바르지 않습니다(답이 중간에 잘렸을 수 있음). 다시 시도하거나 다른 모델을 고르세요.");
+    }
+    chunk.forEach((p, pos) => {
+      const raw = parsed.questions.find((q) => q.index === p.index) ?? parsed.questions[pos];
       const core = normalizeCore(raw);
-      if (!core) continue;
+      if (!core) return;
       out.push({
         ...core,
         id: uid(),
@@ -304,7 +383,8 @@ export async function generateQuestions(opts: {
         createdAt: Date.now(),
       });
       avoid.push(core.stem.slice(0, 80));
-    }
+    });
+    done += chunk.length;
   }
   opts.onProgress?.(plan.length, plan.length);
   if (!out.length) throw new Error("문항을 만들지 못했습니다. 다시 시도해 주세요.");
@@ -341,11 +421,36 @@ export async function verifyQuestions(
   const rv = requireModel("review");
   const quick = getSettings().verifyMode === "quick";
   const search = useSearch && PROVIDERS[rv.ref.provider].supportsSearch;
-  const hooks: CallHooks = { onNotice: live?.onNotice, signal: live?.signal };
-  const result: Question[] = [];
-  for (let s = 0; s < qs.length; s += BATCH) {
-    onProgress?.(s, qs.length);
-    const chunk = qs.slice(s, s + BATCH);
+  // 분당 토큰 제한이 빡빡하면 블라인드 풀이와 검수를 동시에 보내지 않고 차례로 보낸다
+  const tight = tokenBudget(rv.ref.provider) < Infinity;
+  const size = batchSize(rv.ref.provider);
+  const results = new Map<string, Question>();
+  const queue: Question[][] = [];
+  for (let s = 0; s < qs.length; s += size) queue.push(qs.slice(s, s + size));
+  let done = 0;
+
+  while (queue.length) {
+    const chunk = queue.shift()!;
+    onProgress?.(done, qs.length);
+    try {
+      const checked = await verifyChunk(chunk);
+      checked.forEach((q) => results.set(q.id, q));
+      done += chunk.length;
+    } catch (e) {
+      if (e instanceof ProviderError && e.tooLarge && chunk.length > 1) {
+        const h = Math.ceil(chunk.length / 2);
+        queue.unshift(chunk.slice(0, h), chunk.slice(h));
+        live?.onNotice?.("요청이 커서 문항을 나눠 검증합니다…");
+        continue;
+      }
+      throw e;
+    }
+  }
+  onProgress?.(qs.length, qs.length);
+  return qs.map((q) => results.get(q.id) ?? q);
+
+  async function verifyChunk(chunk: Question[]): Promise<Question[]> {
+    const hooks = { onNotice: live?.onNotice, signal: live?.signal, canSplit: chunk.length > 1 };
     const blindText = chunk.map((q, i) => renderQuestion(q, i, false)).join("\n\n");
     const reviewText = chunk.map((q, i) => renderQuestion(q, i, true, q)).join("\n\n");
 
@@ -358,40 +463,57 @@ export async function verifyQuestions(
       });
     };
 
-    // 검수 요청(정밀: 정답·해설을 보여 주고 검수 / 간단: 먼저 스스로 푼 뒤 검수까지 한 번에)
-    const reviewCall = callAI(
-      "review",
-      {
-        system: reviewSystemPrompt(subject, search, quick),
-        user: quick
-          ? `다음 ${chunk.length}개 문항을 검수하라.\n\n[1부 문제]\n\n${blindText}\n\n[2부 출제자 정답·해설]\n\n${reviewText}`
-          : `다음 ${chunk.length}개 문항을 검수하라.\n\n${reviewText}`,
-        schema: search ? undefined : quick ? quickReviewSchema() : reviewSchema,
-        search,
-        temperature: 0,
-        purpose: "review",
-        onProgress: (p) => ((prog.review = p), report()),
-      },
-      hooks,
-    );
-    const blindCall = quick
-      ? Promise.resolve(null)
-      : callAI(
-          "review",
-          {
-            system: blindSystemPrompt(subject.name),
-            user: `다음 ${chunk.length}개 문항을 풀어라.\n\n${blindText}`,
-            schema: blindSchema,
-            temperature: 0,
-            purpose: "blind",
-            onProgress: (p) => ((prog.blind = p), report()),
-          },
-          hooks,
-        );
-    const [blindRes, reviewRes] = await Promise.allSettled([blindCall, reviewCall]);
+    // 검수(정밀: 정답·해설을 보여 주고 검수 / 간단: 먼저 스스로 푼 뒤 검수까지 한 번에)
+    const reviewCall = () =>
+      callAI(
+        "review",
+        {
+          system: reviewSystemPrompt(subject, search, quick),
+          user: quick
+            ? `다음 ${chunk.length}개 문항을 검수하라.\n\n[1부 문제]\n\n${blindText}\n\n[2부 출제자 정답·해설]\n\n${reviewText}`
+            : `다음 ${chunk.length}개 문항을 검수하라.\n\n${reviewText}`,
+          schema: search ? undefined : quick ? quickReviewSchema() : reviewSchema,
+          search,
+          temperature: 0,
+          purpose: "review",
+          onProgress: (p) => ((prog.review = p), report()),
+          maxOutputTokens: wantOut(quick ? "quick" : "review", chunk.length),
+        },
+        hooks,
+      );
+    const blindCall = () =>
+      quick
+        ? Promise.resolve(null)
+        : callAI(
+            "review",
+            {
+              system: blindSystemPrompt(subject.name),
+              user: `다음 ${chunk.length}개 문항을 풀어라.\n\n${blindText}`,
+              schema: blindSchema,
+              temperature: 0,
+              purpose: "blind",
+              onProgress: (p) => ((prog.blind = p), report()),
+              maxOutputTokens: wantOut("blind", chunk.length),
+            },
+            hooks,
+          );
+
+    const settle = <T,>(p: Promise<T>) =>
+      p.then(
+        (value) => ({ status: "fulfilled" as const, value }),
+        (reason: unknown) => ({ status: "rejected" as const, reason }),
+      );
+    let blindRes, reviewRes;
+    if (tight) {
+      blindRes = await settle(blindCall());
+      reviewRes = await settle(reviewCall());
+    } else {
+      [blindRes, reviewRes] = await Promise.all([settle(blindCall()), settle(reviewCall())]);
+    }
 
     for (const r of [blindRes, reviewRes])
-      if (r.status === "rejected" && r.reason instanceof ProviderError && r.reason.reason === "ABORTED") throw r.reason;
+      if (r.status === "rejected" && r.reason instanceof ProviderError && (r.reason.reason === "ABORTED" || (r.reason.tooLarge && chunk.length > 1)))
+        throw r.reason;
 
     let blind: BlindResult[] = [];
     if (blindRes.status === "fulfilled" && blindRes.value) {
@@ -411,6 +533,12 @@ export async function verifyQuestions(
       try {
         reviews = parseJsonLoose<{ reviews: typeof reviews }>(reviewRes.value.res.text).reviews;
       } catch (e) {
+        // 출력이 잘렸을 수 있음: 여러 문항이면 나눠서 다시
+        if (chunk.length > 1) {
+          const err = new ProviderError(rv.ref.provider, 413, "검수 응답이 잘렸습니다.", "TOO_LARGE");
+          err.tooLarge = true;
+          throw err;
+        }
         reviewError = friendlyError(e);
       }
     } else {
@@ -421,14 +549,12 @@ export async function verifyQuestions(
         .filter((r) => typeof r.blindAnswer === "number")
         .map((r) => ({ index: r.index, answer: r.blindAnswer!, flag: r.blindFlag || "ok", reason: r.blindReason || "" }));
 
-    chunk.forEach((q, i) => {
+    return chunk.map((q, i) => {
       const r = reviews.find((x) => x.index === i);
       const b = blind.find((x) => x.index === i);
-      result.push({ ...q, verification: mergeVerification(q, r, b, sources, reviewError, label) });
+      return { ...q, verification: mergeVerification(q, r, b, sources, reviewError, label) };
     });
   }
-  onProgress?.(qs.length, qs.length);
-  return result;
 }
 
 const RANK = { pass: 0, revise: 1, reject: 2, error: 3 } as const;

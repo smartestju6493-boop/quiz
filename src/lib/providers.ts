@@ -100,6 +100,15 @@ export class ProviderError extends Error {
   retryAfterMs?: number;
   /** 하루 한도 초과(기다려도 오늘은 안 풀림) */
   daily?: boolean;
+  /** 한 번의 요청이 너무 큼(나눠서 보내야 함) */
+  tooLarge?: boolean;
+}
+
+/** "6m50.8s", "7.66s", "450ms" → ms */
+function groqDurationMs(v: string): number | undefined {
+  let ms = 0;
+  for (const [, n, u] of v.matchAll(/([\d.]+)(ms|h|m|s)/g)) ms += +n * ({ ms: 1, s: 1000, m: 60000, h: 3600000 } as const)[u as "ms" | "s" | "m" | "h"];
+  return ms ? Math.ceil(ms) : undefined;
 }
 
 /** "37s", "1.5s" 같은 Google Duration 문자열 → ms */
@@ -151,9 +160,17 @@ async function readError(provider: ProviderId, res: Response): Promise<ProviderE
   const reset = Number(res.headers?.get?.("x-ratelimit-reset"));
   if (!retryAfterMs && reset > Date.now()) retryAfterMs = reset - Date.now();
   if (/per ?day|daily|requests per day/i.test(msg)) daily = true;
+  const after = /try again in ([\d.hms]+)/i.exec(msg);
+  if (!retryAfterMs && after) retryAfterMs = groqDurationMs(after[1]);
+  if (/tokens per day|requests per day|\(TPD\)|\(RPD\)/i.test(msg)) daily = true;
+  const tooLarge = res.status === 413 || /request too large|reduce your message size|context length|maximum context/i.test(msg);
+  const tpm = /tokens per minute \(TPM\): Limit (\d+)/i.exec(msg);
+  if (tpm) tpmLimit[provider] = Number(tpm[1]);
+  if (!reason && /tokens per minute/i.test(msg)) reason = "TPM";
   const err = new ProviderError(provider, res.status, msg, reason, meta);
   err.retryAfterMs = retryAfterMs;
   err.daily = daily;
+  err.tooLarge = tooLarge;
   return err;
 }
 
@@ -213,6 +230,25 @@ export interface ChatRequest {
   onProgress?: (p: StreamProgress) => void;
   /** 사용자가 ‘중지’를 누르면 취소 */
   signal?: AbortSignal;
+  /** 출력 토큰 상한(분당 토큰 제한이 있는 제공자에서 요청 크기를 맞추는 데 사용) */
+  maxOutputTokens?: number;
+}
+
+/**
+ * 분당 토큰(TPM) 제한. Groq 무료 플랜은 모델당 8,000 정도이고 ‘입력 + 출력 상한’이 이 값을 넘는 요청은 413 으로 거절된다.
+ * 응답 헤더로 실제 값을 알게 되면 갱신한다.
+ */
+const tpmLimit: Partial<Record<ProviderId, number>> = { groq: 8000 };
+export function tokenBudget(p: ProviderId): number {
+  const t = tpmLimit[p];
+  return t ? Math.floor(t * 0.85) : Infinity;
+}
+
+/** 한국어 섞인 글의 토큰 수 대략 추정(넉넉하게) */
+export function estimateTokens(text: string): number {
+  let hangul = 0;
+  for (const ch of text) if (ch >= "\uac00" && ch <= "\ud7a3") hangul++;
+  return Math.ceil(hangul * 1.1 + (text.length - hangul) / 3.2) + 20;
 }
 
 export interface StreamProgress {
@@ -396,6 +432,12 @@ async function openAIChat(
     ],
   };
   if (structured && req.schema) body.response_format = { type: "json_object" };
+  if (req.maxOutputTokens) body[provider === "groq" ? "max_completion_tokens" : "max_tokens"] = req.maxOutputTokens;
+  if (provider === "groq" && model.startsWith("openai/gpt-oss")) {
+    // 생각(추론) 토큰도 분당 한도에 들어가므로 짧게
+    body.reasoning_effort = "low";
+    body.include_reasoning = false;
+  }
 
   let raw = "";
   let finish = "";
@@ -422,7 +464,7 @@ async function openAIChat(
         else if (j.x_groq?.usage) usage = j.x_groq.usage;
       },
     );
-    if (provider === "groq") captureGroqHeaders(res.headers, model);
+    if (provider === "groq") captureGroqHeaders(res.headers, model, (n) => (tpmLimit.groq = n));
   } catch (e) {
     if (structured && req.schema && e instanceof ProviderError && e.status === 400 && /response_format|json/i.test(e.message))
       return openAIChat(provider, model, key, req, false);

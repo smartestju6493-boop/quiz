@@ -285,7 +285,9 @@ export async function refreshOpenRouter(apiKey: string): Promise<void> {
 }
 
 /** Groq 응답 헤더에서 일일 요청 한도를 읽는다(브라우저에 노출되는 경우에만). */
-export function captureGroqHeaders(h: Headers, model: string) {
+export function captureGroqHeaders(h: Headers, model: string, onTpm?: (n: number) => void) {
+  const tpm = Number(h.get("x-ratelimit-limit-tokens"));
+  if (tpm > 0) onTpm?.(tpm);
   const limit = Number(h.get("x-ratelimit-limit-requests"));
   const remaining = Number(h.get("x-ratelimit-remaining-requests"));
   if (!limit || Number.isNaN(remaining)) return;

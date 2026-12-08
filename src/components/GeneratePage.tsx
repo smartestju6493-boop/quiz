@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { subjects, type Subject } from "../subjects";
-import { BATCH, friendlyError, generateQuestions, verifyQuestions } from "../lib/ai";
+import { batchSize, friendlyError, generateQuestions, verifyQuestions } from "../lib/ai";
 import { summarizeToday, useUsage } from "../lib/usage";
 import { download, toMarkdown } from "../lib/export";
 import { PROVIDERS, type ProviderId, type StreamProgress } from "../lib/providers";
@@ -82,7 +82,7 @@ export function GeneratePage(p: Props) {
         formats: [...formats],
         avoidStems: [...p.savedStems, ...results.map((r) => r.stem)],
         extraRequest: extra,
-        onProgress: (d, t) => t > 8 && d < t && stageStart(`문항을 만드는 중 (${d}/${t})`),
+        onProgress: (d, t) => d > 0 && d < t && stageStart(`문항을 만드는 중 (${d}/${t} 완료)`),
         onLive: setLive,
         onNotice: setNotice,
         signal: ctrl.signal,
@@ -143,11 +143,12 @@ export function GeneratePage(p: Props) {
   }
 
   function Estimate() {
-    const batches = Math.ceil(count / BATCH);
+    const batches = Math.ceil(count / batchSize(ai.gen!.provider));
+    const vBatches = Math.ceil(count / batchSize(ai.review!.provider));
     const need = new Map<ProviderId, number>();
     need.set(ai.gen!.provider, batches);
     const vPer = ai.verifyMode === "quick" ? 1 : 2;
-    if (autoVerify) need.set(ai.review!.provider, (need.get(ai.review!.provider) || 0) + batches * vPer);
+    if (autoVerify) need.set(ai.review!.provider, (need.get(ai.review!.provider) || 0) + vBatches * vPer);
     const rows = [...need.entries()].map(([prov, n]) => {
       const t = summarizeToday(usage, prov);
       return { prov, n, t, short: t.remaining !== undefined && n > t.remaining };
@@ -158,7 +159,7 @@ export function GeneratePage(p: Props) {
         <div>
           예상 요청 <b>{total}회</b>{" "}
           <span className="dim">
-            (출제 {batches}{autoVerify ? ` + 검증 ${batches * vPer}` : ""})
+            (출제 {batches}{autoVerify ? ` + 검증 ${vBatches * vPer}` : ""})
           </span>
         </div>
         {rows.map((r) => (

@@ -170,7 +170,19 @@ export function UsagePage() {
                     <td className="nowrap">{PURPOSE_LABEL[e.k]}</td>
                     <td className="num">{nf.format(e.i + e.o)}</td>
                     <td className="nowrap">
-                      {e.s === 200 ? "성공" : e.s === 429 ? <span className="st crit">⛔ 한도 초과</span> : <span className="st crit">✕ 오류 {e.s || ""}</span>}
+                      {e.s === 200 ? (
+                        "성공"
+                      ) : e.s === 429 ? (
+                        <span className="st crit">⛔ 한도 초과</span>
+                      ) : e.s === 413 ? (
+                        <span className="st crit">⛔ 요청이 너무 큼(분당 토큰)</span>
+                      ) : e.s === 499 ? (
+                        <span className="st">중지</span>
+                      ) : e.s === 408 ? (
+                        <span className="st crit">✕ 시간 초과</span>
+                      ) : (
+                        <span className="st crit">✕ 오류 {e.s || ""}</span>
+                      )}
                     </td>
                   </tr>
                 ))}

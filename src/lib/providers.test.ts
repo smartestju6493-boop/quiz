@@ -218,3 +218,64 @@ describe("한도 초과 대응", () => {
     expect(v.verification!.status).toBe("revise"); // 스스로 푼 답(3)이 출제자 정답(2)과 달라서
   });
 });
+
+describe("Groq 분당 토큰(TPM) 대응", () => {
+  beforeEach(() => {
+    calls.length = 0;
+  });
+  const genFor = (body: any) => {
+    // 요청에 들어 있는 문항 index 들만큼 응답
+    const ids = [...String(body.messages[1].content).matchAll(/문항 index (\d+)/g)].map((m) => +m[1]);
+    return { json: { choices: [{ message: { content: JSON.stringify({ questions: ids.map((i) => ({ ...genOut(1).questions[0], index: i })) }) } }] } };
+  };
+  const run = (count: number, onNotice?: (m: string) => void) =>
+    generateQuestions({ subject: subj, topics, count, difficulty: "9급 기본", formats: ["옳은 것"], avoidStems: [], extraRequest: "", onNotice });
+
+  it("3문항씩 나눠 보내고, 입력+출력 상한이 한도 안에 들어가며, gpt-oss 는 추론을 짧게", async () => {
+    loadSettingsFor("u-t1");
+    connectProvider("groq", "gsk_TEST");
+    setModel("gen", { provider: "groq", model: "openai/gpt-oss-120b" });
+    mockFetch((_u, body) => genFor(body));
+    const qs = await run(7);
+    expect(qs).toHaveLength(7);
+    expect(calls).toHaveLength(3); // 3 + 3 + 1
+    for (const c of calls) {
+      expect(c.body.max_completion_tokens).toBeGreaterThan(600);
+      expect(c.body.max_completion_tokens).toBeLessThanOrEqual(6800);
+      expect(c.body.reasoning_effort).toBe("low");
+    }
+  });
+
+  it("서버가 413(요청이 너무 큼)이면 문항을 반으로 나눠 다시 보낸다", async () => {
+    loadSettingsFor("u-t2");
+    connectProvider("groq", "gsk_TEST");
+    setModel("gen", { provider: "groq", model: "openai/gpt-oss-120b" });
+    mockFetch((_u, body) => {
+      const n = [...String(body.messages[1].content).matchAll(/문항 index (\d+)/g)].length;
+      return n > 1
+        ? { status: 413, json: { error: { message: "Request too large for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Requested 9100, please reduce your message size and try again." } } }
+        : genFor(body);
+    });
+    const notes: string[] = [];
+    const qs = await run(3, (m) => notes.push(m));
+    expect(qs).toHaveLength(3);
+    expect(notes.some((m) => m.includes("나눠"))).toBe(true);
+  });
+
+  it("분당 토큰 한도(429, try again in)면 알려 준 시간만큼 기다렸다 여러 번 다시 시도", async () => {
+    loadSettingsFor("u-t3");
+    connectProvider("groq", "gsk_TEST");
+    setModel("gen", { provider: "groq", model: "openai/gpt-oss-120b" });
+    let n = 0;
+    mockFetch((_u, body) =>
+      n++ < 2
+        ? { status: 429, json: { error: { message: "Rate limit reached for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Used 7000, Requested 3000. Please try again in 0.05s." } } }
+        : genFor(body),
+    );
+    const notes: string[] = [];
+    const qs = await run(1, (m) => notes.push(m));
+    expect(qs).toHaveLength(1);
+    expect(calls).toHaveLength(3);
+    expect(notes.some((m) => m.includes("분당 토큰 한도"))).toBe(true);
+  });
+});
