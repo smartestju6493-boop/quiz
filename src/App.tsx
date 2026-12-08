@@ -101,6 +101,9 @@ export default function App() {
               ? "데모 모드: 실제 로그인·AI 호출 없이 샘플로 동작합니다."
               : "Drive 권한은 이 앱이 만든 파일에만 접근합니다. 다른 파일은 보거나 바꿀 수 없습니다."}
           </p>
+          <p className="legal">
+            <a href="./privacy.html">개인정보처리방침</a> · <a href="./terms.html">서비스 약관</a>
+          </p>
         </div>
       </div>
     );

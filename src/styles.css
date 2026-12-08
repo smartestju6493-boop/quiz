@@ -315,3 +315,6 @@ textarea, .filters input, .filters select, .memo input { width: 100%; border: 1p
 .storage-line .push { margin-left: auto; display: flex; gap: 12px; }
 .file-link { cursor: pointer; }
 @media (max-width: 900px) { .sync .dim { display: none; } }
+
+.legal { margin: 14px 0 0; font-size: 12.5px; }
+.legal a { color: var(--ink-3); }
