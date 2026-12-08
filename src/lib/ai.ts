@@ -85,9 +85,43 @@ function normalizeCore(raw: Partial<QuestionCore> | null | undefined): QuestionC
   };
 }
 
+/** Gemini 키 관련 오류를 원인별로 풀어서 안내 */
+function geminiKeyHelp(e: ProviderError): string | null {
+  const r = e.reason;
+  const m = e.message;
+  const site = `${location.origin}/*`;
+  if (r === "API_KEY_INVALID" || /API key not valid/i.test(m))
+    return "Gemini 키가 올바르지 않습니다. 복사할 때 앞뒤가 잘리지 않았는지, 삭제된 키가 아닌지 확인하세요. 방금 만든 키라면 1~2분 뒤 다시 시도해 보세요.";
+  if (r === "SERVICE_DISABLED" || /has not been used in project|is disabled/i.test(m))
+    return (
+      "이 키가 만들어진 Google Cloud 프로젝트에서 Gemini API(Generative Language API)가 꺼져 있습니다. " +
+      (e.meta.activationUrl ? `${e.meta.activationUrl} 에서 ‘사용’을 누르고 ` : "Google Cloud 콘솔 › API 및 서비스 › 라이브러리에서 ‘Generative Language API’를 사용 설정한 뒤 ") +
+      "몇 분 뒤 다시 시도하세요. 가장 간단한 방법은 Google AI Studio(aistudio.google.com/apikey)에서 키를 만드는 것입니다."
+    );
+  if (r === "API_KEY_HTTP_REFERRER_BLOCKED" || /referer|referrer/i.test(m))
+    return `이 키에 ‘웹사이트 제한’이 걸려 있어 이 사이트에서 쓸 수 없습니다. Google Cloud 콘솔 › API 및 서비스 › 사용자 인증 정보 › 해당 키 › 애플리케이션 제한사항에 ${site} 를 추가하거나 ‘없음’으로 바꾸세요.`;
+  if (r === "API_KEY_SERVICE_BLOCKED" || /are blocked/i.test(m))
+    return "이 키의 ‘API 제한사항’에서 Gemini API(Generative Language API)가 허용되지 않았습니다. Google Cloud 콘솔 › 사용자 인증 정보 › 해당 키 › API 제한사항에 ‘Generative Language API’를 추가하거나 ‘키 제한 안함’으로 바꾸세요.";
+  if (r === "API_KEY_ANDROID_APP_BLOCKED" || r === "API_KEY_IOS_APP_BLOCKED" || r === "API_KEY_IP_ADDRESS_BLOCKED")
+    return "이 키에 Android/iOS 앱 또는 IP 주소 제한이 걸려 있어 웹사이트에서 쓸 수 없습니다. 키의 애플리케이션 제한사항을 ‘웹사이트’(이 사이트 주소) 또는 ‘없음’으로 바꾸세요.";
+  if (r === "CONSUMER_SUSPENDED" || /leaked|denied access|suspended/i.test(m))
+    return "이 키나 프로젝트가 Google 에 의해 차단되었습니다. Google AI Studio(aistudio.google.com/apikey)에서 새 키를 만들어 연결하세요.";
+  if (/location is not supported/i.test(m)) return "현재 접속 지역에서는 Gemini API 를 쓸 수 없다는 응답입니다. VPN 을 쓰고 있다면 끄고 다시 시도하세요.";
+  if (e.status === 429 && /limit: ?0\b/.test(m))
+    return "이 키의 프로젝트에는 선택한 모델의 무료 한도가 없습니다(0). ‘AI 연결’에서 다른 모델(예: Flash 계열)을 고르거나, AI Studio 기본 프로젝트의 키를 쓰세요.";
+  if (e.status === 403 || r === "PERMISSION_DENIED")
+    return "Gemini 가 요청을 거부했습니다(권한 없음). 키의 제한사항(웹사이트·API 제한)과, 키를 만든 프로젝트에서 Generative Language API 가 켜져 있는지 확인하세요.";
+  return null;
+}
+
 export function friendlyError(e: unknown): string {
   if (e instanceof ProviderError) {
     const name = PROVIDERS[e.provider].name;
+    const code = e.reason ? ` [${e.reason}]` : "";
+    if (e.provider === "gemini") {
+      const help = geminiKeyHelp(e);
+      if (help) return `${help}${code}`;
+    }
     if (e.status === 401 || e.status === 403 || /api key|invalid.*key|unauthori/i.test(e.message))
       return `${name} 키가 올바르지 않거나 만료되었습니다. ‘AI 연결’에서 다시 연결해 주세요. (${e.message})`;
     if (e.status === 429 || /quota|rate.?limit|RESOURCE_EXHAUSTED/i.test(e.message))
@@ -95,7 +129,7 @@ export function friendlyError(e: unknown): string {
     if (e.status === 402) return `${name} 크레딧이 부족합니다. 무료 모델([무료] 표시)을 고르거나 크레딧을 충전하세요.`;
     if (e.status === 404 || /not found|does not exist|not supported/i.test(e.message))
       return `${name}에서 선택한 모델을 찾을 수 없습니다. ‘AI 연결’에서 모델을 다시 고르세요. (${e.message})`;
-    return `${name} 오류: ${e.message}`;
+    return `${name} 오류: ${e.message}${code}`;
   }
   const msg = e instanceof Error ? e.message : String(e);
   if (/Failed to fetch|NetworkError/i.test(msg)) return "네트워크 오류로 AI 제공자에 연결하지 못했습니다. 인터넷 연결을 확인하세요.";

@@ -27,7 +27,8 @@ export const PROVIDERS: Record<ProviderId, ProviderInfo> = {
     tagline: "구글 계정으로 무료 키 발급 · 한국어 품질 좋음 · 검색으로 법령 확인 가능",
     keyPrefix: "AIza",
     keyPage: "https://aistudio.google.com/apikey",
-    signupNote: "로그인한 구글 계정으로 Google AI Studio 에서 바로 키를 만들 수 있습니다. 카드 등록이 필요 없습니다.",
+    signupNote:
+      "로그인한 구글 계정으로 Google AI Studio 에서 바로 키를 만들 수 있습니다. 카드 등록이 필요 없습니다. Google Cloud 콘솔에서 따로 만든 키는 API 사용 설정·키 제한을 직접 맞춰야 하니, AI Studio 에서 만드는 것을 권장합니다.",
     supportsSearch: true,
     defaultGen: "gemini-3.8-flash",
     defaultReview: "gemini-4-hydrogen",
@@ -72,6 +73,9 @@ export class ProviderError extends Error {
     public provider: ProviderId,
     public status: number,
     message: string,
+    /** Google 오류의 ErrorInfo.reason (예: API_KEY_INVALID, SERVICE_DISABLED) */
+    public reason = "",
+    public meta: Record<string, string> = {},
   ) {
     super(message);
   }
@@ -95,13 +99,20 @@ function openAIHeaders(provider: "openrouter" | "groq", key: string): Record<str
 
 async function readError(provider: ProviderId, res: Response): Promise<ProviderError> {
   let msg = `${res.status}`;
+  let reason = "";
+  let meta: Record<string, string> = {};
   try {
     const j = await res.json();
     msg = j?.error?.message || j?.error?.metadata?.raw || JSON.stringify(j).slice(0, 300);
+    const info = (j?.error?.details || []).find((d: { reason?: string }) => d?.reason);
+    if (info) {
+      reason = String(info.reason);
+      meta = info.metadata || {};
+    } else if (typeof j?.error?.status === "string") reason = j.error.status;
   } catch {
     /* 본문 없음 */
   }
-  return new ProviderError(provider, res.status, msg);
+  return new ProviderError(provider, res.status, msg, reason, meta);
 }
 
 /** 연결 확인 겸 모델 목록 조회 */

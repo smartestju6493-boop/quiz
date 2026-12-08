@@ -69,3 +69,26 @@ describe("providers", () => {
     await expect(generateQuestions({ subject: subj, topics, count: 1, difficulty: "7급", formats: ["옳은 것"], avoidStems: [], extraRequest: "" })).rejects.toSatisfy((e: any) => friendlyError(e).includes("Groq 키가 올바르지"));
   });
 });
+
+describe("Gemini 키 오류 안내", () => {
+  const err = (status: number, reason: string, message: string, metadata: Record<string, string> = {}) => ({
+    status,
+    json: { error: { code: status, message, status: "X", details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, metadata }] } },
+  });
+  const cases: [ReturnType<typeof err>, string][] = [
+    [err(400, "API_KEY_INVALID", "API key not valid. Please pass a valid API key."), "키가 올바르지 않습니다"],
+    [err(403, "SERVICE_DISABLED", "Generative Language API has not been used in project 123", { activationUrl: "https://console.developers.google.com/apis/api/generativelanguage.googleapis.com/overview?project=123" }), "activationUrl".length ? "overview?project=123" : ""],
+    [err(403, "API_KEY_HTTP_REFERRER_BLOCKED", "Requests from referer https://app.example/ are blocked."), "https://app.example/*"],
+    [err(403, "API_KEY_SERVICE_BLOCKED", "Requests to this API generativelanguage.googleapis.com method ... are blocked."), "API 제한사항"],
+  ];
+  for (const [res, expectText] of cases) {
+    it(res.json.error.details[0].reason, async () => {
+      loadSettingsFor("u-err");
+      connectProvider("gemini", "AIzaTEST");
+      mockFetch(() => res);
+      await expect(
+        generateQuestions({ subject: subj, topics, count: 1, difficulty: "9급 기본", formats: ["옳은 것"], avoidStems: [], extraRequest: "" }),
+      ).rejects.toSatisfy((e: any) => friendlyError(e).includes(expectText));
+    });
+  }
+});
